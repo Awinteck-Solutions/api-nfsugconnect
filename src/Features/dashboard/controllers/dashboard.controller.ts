@@ -1166,67 +1166,16 @@ export class DashboardController {
 
       const available = Boolean(req.body?.mentorshipAvailable);
       const availability = String(req.body?.mentorAvailability || user.mentorAvailability || "2 slots/month").trim().slice(0, 120);
-      const name = [user.firstname, user.lastname].filter(Boolean).join(" ") || "Alumni mentor";
-      const slug = String(user.mentorSlug || user.handle || `mentor-${String(user._id).slice(-8)}`)
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")
-        .replace(/^-+|-+$/g, "") || `mentor-${String(user._id).slice(-8)}`;
       const focusAreas = Array.isArray(req.body?.focusAreas)
         ? req.body.focusAreas.map((item: any) => String(item).trim()).filter(Boolean).slice(0, 12)
         : [];
-      const payload = {
-        title: name,
-        name,
-        slug,
-        email: user.email,
-        headline: user.headline || "",
-        bio: user.bio || "",
-        program: user.program || "",
-        classYear: user.classYear || null,
-        company: user.organisation || "",
-        location: user.location || "",
-        avatar: user.profileImage || "",
-        image: user.profileImage || "",
+      const { mentorSlugForUser, syncMentorPublicRecords } = await import("../../../helpers/mentor-public");
+      const slug = mentorSlugForUser(user);
+      await syncMentorPublicRecords(user, {
+        available,
         availability,
-        mentorshipAvailable: available,
         focusAreas,
-        expertise: focusAreas,
-        rating: 5,
-        menteeCount: Number((user as any).menteeCount || 0),
-        userId: String(user._id),
-      };
-
-      if (available) {
-        await FeatureRecord.updateOne(
-          { feature: "mentors", kind: "item", slug },
-          { $set: { feature: "mentors", kind: "item", slug, data: payload } },
-          { upsert: true },
-        );
-        const profileSlug = String(user.handle || slug).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || slug;
-        const existingProfile = await FeatureRecord.findOne({ feature: "alumni-profiles", kind: "item", slug: profileSlug }).lean();
-        await FeatureRecord.updateOne(
-          { feature: "alumni-profiles", kind: "item", slug: profileSlug },
-          {
-            $set: {
-              feature: "alumni-profiles",
-              kind: "item",
-              slug: profileSlug,
-              data: {
-                ...(existingProfile?.data || {}),
-                ...payload,
-                mentorshipAvailable: true,
-                slug: profileSlug,
-              },
-            },
-          },
-          { upsert: true },
-        );
-      } else if (user.mentorSlug || slug) {
-        await FeatureRecord.updateOne(
-          { feature: "mentors", kind: "item", slug: user.mentorSlug || slug },
-          { $set: { "data.mentorshipAvailable": false, "data.availability": "Unavailable" } },
-        );
-      }
+      });
 
       await User.updateOne(
         { _id: user._id },

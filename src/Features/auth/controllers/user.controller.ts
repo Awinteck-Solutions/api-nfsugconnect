@@ -356,6 +356,10 @@ export class UserController {
         await ensureYearGroupRecords(nextYear, user.yearGroupSlug || existing.yearGroupSlug || `class-of-${nextYear}`);
       }
       const refreshed = await User.findById(id).select("-password -otp -__v").lean();
+      if (refreshed && (refreshed as any).mentorshipAvailable) {
+        const { syncMentorPublicRecords } = await import("../../../helpers/mentor-public");
+        await syncMentorPublicRecords(refreshed);
+      }
       return res.status(201).json({
         status: true,
         message: "User update success",

@@ -100,7 +100,8 @@ export class UploadController {
       res.status(400).json({ status: false, message: "Choose an image to upload" });
       return;
     }
-    const url = `${req.protocol}://${req.get("host")}/uploads/images/${file.filename}`;
+    // Store a host-relative path so the web app can resolve it against the active API base URL.
+    const url = `/uploads/images/${file.filename}`;
     res.status(201).json({
       status: true,
       message: "Image uploaded",
@@ -113,7 +114,7 @@ export class UploadController {
       res.status(400).json({ status: false, message: "Choose a file to upload" });
       return;
     }
-    const url = `${req.protocol}://${req.get("host")}/uploads/files/${file.filename}`;
+    const url = `/uploads/files/${file.filename}`;
     res.status(201).json({
       status: true,
       message: "File uploaded",

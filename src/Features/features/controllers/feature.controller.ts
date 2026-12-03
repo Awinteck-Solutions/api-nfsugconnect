@@ -9,6 +9,7 @@ import {
   BroadcastAudience,
   isBroadcastable,
 } from "../../../helpers/mail/broadcast.service";
+import { overlayMentorFromUser } from "../../../helpers/mentor-public";
 
 function cvSnapshot(user: any) {
   if (!user) return null;
@@ -65,6 +66,30 @@ function actorEmail(body: any, user: any) {
 function titleOf(record: any) {
   const data = record?.data || {};
   return data.title || data.name || data.headline || record?.slug || "Item";
+}
+
+async function enrichLinkedUserProfiles(feature: string, items: any[]) {
+  if (feature !== "mentors" && feature !== "alumni-profiles") return items;
+  const ids = Array.from(new Set(items.map((item) => item.userId).filter(Boolean).map(String)));
+  const emails = Array.from(new Set(items.map((item) => String(item.email || "").toLowerCase()).filter(Boolean)));
+  if (!ids.length && !emails.length) return items;
+
+  const users = await User.find({
+    $or: [
+      ...(ids.length ? [{ _id: { $in: ids } }] : []),
+      ...(emails.length ? [{ email: { $in: emails } }] : []),
+    ],
+  })
+    .select("firstname lastname email headline bio location organisation industry program profileImage classYear mentorshipAvailable mentorAvailability mentorSlug skills handle socials education experience achievements certifications languages")
+    .lean();
+
+  const byId = new Map(users.map((user: any) => [String(user._id), user]));
+  const byEmail = new Map(users.map((user: any) => [String(user.email || "").toLowerCase(), user]));
+
+  return items.map((item) => {
+    const user = (item.userId && byId.get(String(item.userId))) || byEmail.get(String(item.email || "").toLowerCase());
+    return user ? overlayMentorFromUser(item, user) : item;
+  });
 }
 
 async function notifyActionMails(
@@ -411,6 +436,10 @@ export class FeatureController {
       if (feature === "community" || feature === "year-groups") {
         response = await attachLiveMemberCounts(response);
       }
+      response = await enrichLinkedUserProfiles(feature, response);
+      if (feature === "mentors") {
+        response = response.filter((item) => item.mentorshipAvailable !== false);
+      }
       return res.json({
         status: true,
         message: `${feature} loaded`,
@@ -508,7 +537,8 @@ export class FeatureController {
           }
         }
       }
-      return res.json({ status: true, message: `${feature} loaded`, response });
+      const [enriched] = await enrichLinkedUserProfiles(feature, [response]);
+      return res.json({ status: true, message: `${feature} loaded`, response: enriched || response });
     } catch (error) {
       return res.status(500).json({ status: false, message: "System error" });
     }
