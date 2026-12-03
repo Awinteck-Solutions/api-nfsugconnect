@@ -3,9 +3,72 @@ import User from "../../auth/schema/user.schema";
 import Interaction from "../../features/schema/interaction.schema";
 import FeatureRecord from "../../features/schema/feature-record.schema";
 
-const interactionStatuses = ["NEW", "REVIEWED", "ARCHIVED"];
+const interactionStatuses = ["NEW", "PENDING", "APPROVED", "REJECTED", "PUBLISHED", "REVIEWED", "ARCHIVED"];
 const memberRoles = ["STUDENT", "ALUMNI"];
 const actorFields = "firstname lastname email role profileImage";
+
+function slugify(value: string) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+}
+
+async function publishSubmission(interaction: any) {
+  const feature = String(interaction.feature || "");
+  const payload = interaction.payload || {};
+  const title = String(payload.title || payload.name || interaction.targetSlug || "Untitled").trim();
+  const slug = slugify(payload.publishedSlug || payload.slug || interaction.targetSlug || title) || `item-${Date.now().toString(36)}`;
+  const base: any = {
+    title,
+    name: title,
+    slug,
+    description: payload.details || payload.description || "",
+    longDescription: payload.details || payload.description || "",
+    image: payload.image || payload.cover || "",
+    cover: payload.cover || payload.image || "",
+    location: payload.location || "",
+    date: payload.date || "",
+    deadline: payload.deadline || "",
+    company: payload.company || "",
+    category: payload.category || "",
+    visibility: "published",
+    submittedBy: interaction.actorId ? String(interaction.actorId) : null,
+    sourceSubmissionId: String(interaction._id),
+  };
+
+  if (feature === "community") {
+    base.hostDisplayName = payload.fullName || "Community host";
+    base.hostName = payload.fullName || "Community host";
+    base.memberCount = 0;
+    base.members = [];
+    base.tags = [payload.category || "Community"].filter(Boolean);
+    base.isYearGroup = false;
+  }
+  if (feature === "events") {
+    base.format = payload.format || "In person";
+    base.campus = payload.campus || payload.location || "";
+  }
+  if (feature === "jobs") {
+    base.salary = payload.salary || "";
+    base.type = payload.type || "Full-time";
+  }
+  if (feature === "news") {
+    base.excerpt = String(payload.details || "").slice(0, 180);
+  }
+
+  await FeatureRecord.findOneAndUpdate(
+    { feature, kind: "item", slug },
+    { $set: { feature, kind: "item", slug, data: base } },
+    { upsert: true, new: true, setDefaultsOnInsert: true },
+  );
+  interaction.status = "PUBLISHED";
+  interaction.payload = { ...payload, publishedSlug: slug, slug, title };
+  interaction.targetSlug = slug;
+  await interaction.save();
+  return slug;
+}
 
 function recordTitle(data: any, slug: string) {
   return data?.title || data?.name || data?.label || slug;
@@ -63,17 +126,30 @@ export class AdminDataController {
 
   static async updateSubmission(req: Request, res: Response) {
     try {
-      const updates: any = {};
-      if (req.body.status) {
-        if (!interactionStatuses.includes(req.body.status)) return res.status(400).json({ status: false, message: "Unknown status" });
-        updates.status = req.body.status;
-      }
-      if (typeof req.body.note === "string") updates.note = req.body.note;
-      const interaction = await Interaction.findByIdAndUpdate(req.params.id, updates, { new: true }).populate("actorId", actorFields);
+      const interaction = await Interaction.findById(req.params.id);
       if (!interaction) return res.status(404).json({ status: false, message: "Submission not found" });
-      const [item] = await attachTargets([interaction]);
-      return res.json({ status: true, message: "Submission updated", response: item });
+      if (typeof req.body.note === "string") interaction.note = req.body.note;
+      const nextStatus = req.body.status ? String(req.body.status) : "";
+      if (nextStatus) {
+        if (!interactionStatuses.includes(nextStatus)) return res.status(400).json({ status: false, message: "Unknown status" });
+        if (nextStatus === "PUBLISHED" || (nextStatus === "APPROVED" && req.body.publish)) {
+          await publishSubmission(interaction);
+        } else {
+          interaction.status = nextStatus;
+          await interaction.save();
+        }
+      } else {
+        await interaction.save();
+      }
+      const populated = await Interaction.findById(interaction._id).populate("actorId", actorFields);
+      const [item] = await attachTargets([populated]);
+      return res.json({
+        status: true,
+        message: interaction.status === "PUBLISHED" ? "Submission published to the site" : "Submission updated",
+        response: item,
+      });
     } catch (error) {
+      console.error("[admin/submissions]", error);
       return res.status(500).json({ status: false, message: "System error" });
     }
   }
@@ -132,6 +208,47 @@ export class AdminDataController {
       if (req.body.status) {
         if (!["ACTIVE", "DEACTIVE"].includes(req.body.status)) return res.status(400).json({ status: false, message: "Unknown status" });
         updates.status = req.body.status;
+      }
+      if (Array.isArray(req.body.managedCommunitySlugs)) {
+        updates.managedCommunitySlugs = req.body.managedCommunitySlugs
+          .map((slug: any) => String(slug || "").trim())
+          .filter(Boolean)
+          .slice(0, 40);
+      }
+      if (typeof req.body.communityAdminSlug === "string") {
+        const slug = req.body.communityAdminSlug.trim();
+        const member = await User.findOne({ _id: req.params.id, role: { $in: memberRoles } });
+        if (!member) return res.status(404).json({ status: false, message: "Member not found" });
+        const current = new Set((member.managedCommunitySlugs || []).map((item: string) => String(item)));
+        if (req.body.communityAdmin === false) current.delete(slug);
+        else if (slug) current.add(slug);
+        updates.managedCommunitySlugs = Array.from(current);
+        if (slug) {
+          const community = await FeatureRecord.findOne({ feature: "community", kind: "item", slug });
+          if (community) {
+            const members = Array.isArray(community.data?.members) ? [...community.data.members] : [];
+            const fullName = [member.firstname, member.lastname].filter(Boolean).join(" ");
+            const idx = members.findIndex((item: any) =>
+              (member.email && item.email && String(item.email).toLowerCase() === String(member.email).toLowerCase())
+              || (item.name && fullName && String(item.name).toLowerCase() === fullName.toLowerCase())
+            );
+            const entry = {
+              id: String(member._id),
+              name: fullName || member.email,
+              email: member.email,
+              handle: member.handle || "",
+              role: req.body.communityAdmin === false ? "Member" : "Admin",
+              avatar: member.profileImage || "",
+              image: member.profileImage || "",
+            };
+            if (idx >= 0) members[idx] = { ...members[idx], ...entry };
+            else members.push(entry);
+            community.data.members = members;
+            community.data.memberCount = Math.max(Number(community.data.memberCount || 0), members.length);
+            community.markModified("data");
+            await community.save();
+          }
+        }
       }
       const member = await User.findOneAndUpdate({ _id: req.params.id, role: { $in: memberRoles } }, updates, { new: true }).select("-password -otp -__v");
       if (!member) return res.status(404).json({ status: false, message: "Member not found" });

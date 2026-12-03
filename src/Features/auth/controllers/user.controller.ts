@@ -23,8 +23,26 @@ const TEXT_LIMITS: Record<string, number> = {
   bio: 2000,
   location: 120,
   organisation: 160,
+  industry: 160,
+  address: 200,
+  city: 80,
+  country: 80,
   interests: 400,
+  cvTemplate: 40,
 };
+const CV_PROFILE_FIELDS = [
+  "industry",
+  "address",
+  "city",
+  "country",
+  "skills",
+  "education",
+  "experience",
+  "achievements",
+  "certifications",
+  "languages",
+  "cvTemplate",
+];
 
 function cleanSocials(value: unknown) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
@@ -34,6 +52,79 @@ function cleanSocials(value: unknown) {
     if (typeof source[key] === "string") socials[key] = source[key].trim().slice(0, 300);
   });
   return socials;
+}
+
+function cleanStringList(value: unknown, limit = 24, itemLimit = 80) {
+  const list = Array.isArray(value)
+    ? value
+    : String(value || "")
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean);
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  list.forEach((item) => {
+    const text = String(item || "").trim().slice(0, itemLimit);
+    const key = text.toLowerCase();
+    if (!text || seen.has(key) || cleaned.length >= limit) return;
+    seen.add(key);
+    cleaned.push(text);
+  });
+  return cleaned;
+}
+
+function cleanEducation(value: unknown) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 12).map((row: any) => ({
+    school: String(row?.school || "").trim().slice(0, 160),
+    degree: String(row?.degree || "").trim().slice(0, 160),
+    field: String(row?.field || "").trim().slice(0, 160),
+    startYear: String(row?.startYear || "").trim().slice(0, 12),
+    endYear: String(row?.endYear || "").trim().slice(0, 12),
+    description: String(row?.description || "").trim().slice(0, 600),
+  })).filter((row) => row.school || row.degree);
+}
+
+function cleanExperience(value: unknown) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 16).map((row: any) => ({
+    role: String(row?.role || "").trim().slice(0, 160),
+    org: String(row?.org || "").trim().slice(0, 160),
+    location: String(row?.location || "").trim().slice(0, 120),
+    startDate: String(row?.startDate || "").trim().slice(0, 40),
+    endDate: String(row?.endDate || "").trim().slice(0, 40),
+    current: Boolean(row?.current),
+    description: String(row?.description || "").trim().slice(0, 800),
+  })).filter((row) => row.role || row.org);
+}
+
+function cleanAchievements(value: unknown) {
+  if (!Array.isArray(value)) return cleanStringList(value, 16, 200).map((title) => ({ title, year: "", description: "" }));
+  return value.slice(0, 16).map((row: any) => {
+    if (typeof row === "string") return { title: row.trim().slice(0, 200), year: "", description: "" };
+    return {
+      title: String(row?.title || "").trim().slice(0, 200),
+      year: String(row?.year || "").trim().slice(0, 12),
+      description: String(row?.description || "").trim().slice(0, 400),
+    };
+  }).filter((row) => row.title);
+}
+
+function cleanCertifications(value: unknown) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 16).map((row: any) => ({
+    name: String(row?.name || "").trim().slice(0, 160),
+    issuer: String(row?.issuer || "").trim().slice(0, 160),
+    year: String(row?.year || "").trim().slice(0, 12),
+  })).filter((row) => row.name);
+}
+
+function cleanLanguages(value: unknown) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 12).map((row: any) => ({
+    name: String(row?.name || "").trim().slice(0, 80),
+    level: String(row?.level || "").trim().slice(0, 80),
+  })).filter((row) => row.name);
 }
 export class UserController {
   // Admin routes
@@ -192,10 +283,10 @@ export class UserController {
   static async updateUser(req: MulterRequest, res: Response) {
     try {
       const id = req.params.id || req["currentUser"].id;
-      const existing = await User.findById(id).select("classYear role alsoAlumni");
+      const existing = await User.findById(id).select("classYear role alsoAlumni yearGroupSlug");
       if (!existing) return res.status(404).json({ status: false, message: "User not found" });
       const yearLocked = Boolean(existing.classYear);
-      const allowedFields = ["firstname", "lastname", "phoneNumber", "profileImage", "classYear", "program", "yearGroupSlug", "handle", "alsoAlumni", "headline", "bio", "location", "organisation", "interests", "socials"];
+      const allowedFields = ["firstname", "lastname", "phoneNumber", "profileImage", "classYear", "program", "yearGroupSlug", "handle", "alsoAlumni", "hidePersonalDetails", "headline", "bio", "location", "organisation", "interests", "socials", ...CV_PROFILE_FIELDS];
       if (req.params.id) allowedFields.push("role", "status");
       const updates = { ...req.body };
       if (yearLocked && !req.params.id) {
@@ -210,6 +301,30 @@ export class UserController {
         if (!allowedFields.includes(key)) return;
         if (key === "socials") {
           user.socials = cleanSocials(updates.socials);
+          return;
+        }
+        if (key === "skills") {
+          user.skills = cleanStringList(updates.skills);
+          return;
+        }
+        if (key === "education") {
+          user.education = cleanEducation(updates.education);
+          return;
+        }
+        if (key === "experience") {
+          user.experience = cleanExperience(updates.experience);
+          return;
+        }
+        if (key === "achievements") {
+          user.achievements = cleanAchievements(updates.achievements);
+          return;
+        }
+        if (key === "certifications") {
+          user.certifications = cleanCertifications(updates.certifications);
+          return;
+        }
+        if (key === "languages") {
+          user.languages = cleanLanguages(updates.languages);
           return;
         }
         if (typeof updates[key] === "string" && TEXT_LIMITS[key]) {
@@ -234,31 +349,30 @@ export class UserController {
         user.yearGroupSlug = `class-of-${user.classYear}`;
       }
 
-      User.updateOne({_id:id}, {...user}, {upsert:false})
-        .then(() => {
-            return res.status(201).json({
-                status:true,
-                message: 'User update success',
-                response: {
-                  role: user.role || existing.role,
-                  alsoAlumni: user.alsoAlumni !== undefined ? Boolean(user.alsoAlumni) : Boolean(existing.alsoAlumni),
-                  classYear: classYear || null,
-                  yearLocked: yearLocked || Boolean(user.classYear),
-                  graduated,
-                },
-            });
-        }).catch((error) => {
-            return res.status(404).json({
-                status: false,
-                message: 'User update failed',
-                other: error
-            });
-        })
+      await User.updateOne({ _id: id }, { ...user }, { upsert: false });
+      const nextYear = classYear || existing.classYear;
+      if (nextYear) {
+        const { ensureYearGroupRecords } = await import("../../dashboard/controllers/dashboard.controller");
+        await ensureYearGroupRecords(nextYear, user.yearGroupSlug || existing.yearGroupSlug || `class-of-${nextYear}`);
+      }
+      const refreshed = await User.findById(id).select("-password -otp -__v").lean();
+      return res.status(201).json({
+        status: true,
+        message: "User update success",
+        response: {
+          ...(refreshed || {}),
+          role: (refreshed as any)?.role || user.role || existing.role,
+          alsoAlumni: refreshed ? Boolean((refreshed as any).alsoAlumni) : (user.alsoAlumni !== undefined ? Boolean(user.alsoAlumni) : Boolean(existing.alsoAlumni)),
+          classYear: (refreshed as any)?.classYear ?? classYear ?? null,
+          yearLocked: yearLocked || Boolean(user.classYear || existing.classYear),
+          graduated,
+        },
+      });
     } catch (error) {
       return res.status(500).json({
         success: false,
         message: "Internal server error",
-        error: error.message,
+        error: (error as Error)?.message,
       });
     }
   }

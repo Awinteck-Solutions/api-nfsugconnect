@@ -63,6 +63,34 @@ Router.patch("/me/year-group",
   }
 );
 
+Router.post("/me/mentor",
+  authentification,
+  (req: Request, res: Response) => {
+    DashboardController.updateMentorProfile(req, res);
+  }
+);
+
+Router.get("/me/posts",
+  authentification,
+  (req: Request, res: Response) => {
+    DashboardController.listMyPosts(req, res);
+  }
+);
+
+Router.post("/me/posts",
+  authentification,
+  (req: Request, res: Response) => {
+    DashboardController.saveMyPost(req, res);
+  }
+);
+
+Router.delete("/me/posts/:id",
+  authentification,
+  (req: Request, res: Response) => {
+    DashboardController.deleteMyPost(req, res);
+  }
+);
+
 Router.get("/admin",
   authentification,
   authorization([Roles.ADMIN]),

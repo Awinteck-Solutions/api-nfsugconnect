@@ -7,7 +7,12 @@ const interactionSchema = new Schema({
   targetSlug: { type: String, default: "" },
   actorId: { type: Schema.Types.ObjectId, ref: "User", default: null },
   payload: { type: Schema.Types.Mixed, default: {} },
-  status: { type: String, enum: ["NEW", "REVIEWED", "ARCHIVED"], default: "NEW", index: true },
+  status: {
+    type: String,
+    enum: ["NEW", "PENDING", "APPROVED", "REJECTED", "PUBLISHED", "REVIEWED", "ARCHIVED"],
+    default: "NEW",
+    index: true,
+  },
   note: { type: String, default: "" },
 }, { timestamps: true });
 

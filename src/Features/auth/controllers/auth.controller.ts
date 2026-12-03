@@ -60,6 +60,15 @@ export class AuthController {
         handle: handle || null,
       });
 
+      if (Number.isFinite(year) && year) {
+        try {
+          const { ensureYearGroupRecords } = await import("../../dashboard/controllers/dashboard.controller");
+          await ensureYearGroupRecords(year, user.yearGroupSlug || `class-of-${year}`);
+        } catch (error) {
+          console.error("[signup] year group ensure failed", (error as Error)?.message || error);
+        }
+      }
+
       const token = encrypt.generateToken({
         id: user.id,
         email: user.email,

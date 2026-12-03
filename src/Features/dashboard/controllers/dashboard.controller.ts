@@ -127,8 +127,27 @@ function personKey(value: string) {
 }
 
 function publicProfile(user: any) {
+  const name = [user.firstname, user.lastname].filter(Boolean).join(" ");
+  if (user.hidePersonalDetails) {
+    return {
+      name,
+      profileImage: user.profileImage || "",
+      avatar: user.profileImage || "",
+      hidePersonalDetails: true,
+      classYear: user.classYear || null,
+      headline: "",
+      bio: "",
+      about: "",
+      location: "",
+      organisation: "",
+      interests: "",
+      program: "",
+      socials: {},
+    };
+  }
   const socials = user?.socials && typeof user.socials === "object" ? user.socials : {};
   return {
+    name,
     headline: user.headline || "",
     bio: user.bio || "",
     about: user.bio || "",
@@ -138,6 +157,7 @@ function publicProfile(user: any) {
     program: user.program || "",
     profileImage: user.profileImage || "",
     classYear: user.classYear || null,
+    hidePersonalDetails: false,
     socials,
   };
 }
@@ -159,7 +179,7 @@ async function enrichMembers(members: any[]) {
   ];
   if (!or.length) return list;
   const users: any[] = await User.find({ $or: or })
-    .select("firstname lastname email handle headline bio location organisation interests socials program profileImage classYear")
+    .select("firstname lastname email handle headline bio location organisation interests socials program profileImage classYear hidePersonalDetails")
     .limit(list.length + 4)
     .lean();
   const byHandle = new Map(users.map((user) => [personKey(user.handle), user]));
@@ -173,11 +193,60 @@ async function enrichMembers(members: any[]) {
     return {
       ...member,
       ...profile,
-      name: member.name || [match.firstname, match.lastname].filter(Boolean).join(" "),
-      avatar: member.avatar || profile.profileImage,
-      image: member.image || profile.profileImage,
+      name: profile.name || member.name || [match.firstname, match.lastname].filter(Boolean).join(" "),
+      avatar: profile.profileImage || member.avatar || "",
+      image: profile.profileImage || member.image || "",
+      slug: member.slug || match.handle || undefined,
+      email: match.email,
     };
   });
+}
+
+async function membersForYearGroup(yearGroup: any, community: any) {
+  const seeded = Array.isArray(community?.members) ? community.members : [];
+  const year = Number(yearGroup?.year);
+  const slug = String(yearGroup?.slug || community?.slug || "");
+  const query: any = { status: { $ne: "DEACTIVE" } };
+  if (slug && year) {
+    query.$or = [{ yearGroupSlug: slug }, { classYear: year }];
+  } else if (slug) {
+    query.yearGroupSlug = slug;
+  } else if (year) {
+    query.classYear = year;
+  } else {
+    return enrichMembers(seeded);
+  }
+  const registered: any[] = await User.find(query)
+    .select("firstname lastname email handle headline bio location organisation interests socials program profileImage classYear hidePersonalDetails role")
+    .limit(5000)
+    .lean();
+  const fromUsers = registered.map((user) => {
+    const profile = publicProfile(user);
+    return {
+      id: String(user._id),
+      name: profile.name || "Member",
+      handle: user.handle || "",
+      slug: user.handle || String(user._id),
+      email: user.email,
+      role: user.role === Roles.ALUMNI ? "Alumni" : "Student",
+      headline: profile.headline,
+      program: profile.program,
+      classYear: profile.classYear,
+      avatar: profile.profileImage,
+      image: profile.profileImage,
+      hidePersonalDetails: Boolean(user.hidePersonalDetails),
+      ...profile,
+    };
+  });
+  const seen = new Set<string>();
+  const merged: any[] = [];
+  for (const member of [...fromUsers, ...seeded]) {
+    const key = personKey(member.email) || personKey(member.handle) || personKey(member.name) || member.id;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    merged.push(member);
+  }
+  return enrichMembers(merged);
 }
 
 function resolveMembership(user: any, community: any, yearGroup: any) {
@@ -190,15 +259,91 @@ function resolveMembership(user: any, community: any, yearGroup: any) {
     return false;
   }) || null;
   const adminNames = Array.isArray(yearGroup?.admins) ? yearGroup.admins.map(personKey) : [];
+  const managed = new Set((Array.isArray(user.managedCommunitySlugs) ? user.managedCommunitySlugs : []).map((slug: string) => String(slug)));
+  const communitySlug = String(community?.slug || yearGroup?.communitySlug || yearGroup?.slug || "");
   const isLeader = Boolean(
     (member?.role && leaderRole.test(String(member.role)))
     || (fullName && adminNames.includes(fullName))
+    || (communitySlug && managed.has(communitySlug))
   );
   return {
     member,
     isLeader,
     role: member?.role || (isLeader ? "Admin" : "Member"),
   };
+}
+
+function yearGroupSeedData(year: number) {
+  const slug = `class-of-${year}`;
+  return {
+    yearGroup: {
+      id: `yg-${year}`,
+      slug,
+      year,
+      program: "Nutrition & Food Science",
+      cover: "",
+      coverMode: "gradient",
+      members: 0,
+      memberCount: 0,
+      admins: [],
+      activity: "",
+      description: `Official year group for the Class of ${year} — alumni of the Department of Nutrition and Food Science, University of Ghana.`,
+      communitySlug: slug,
+      joined: false,
+      isYearGroup: true,
+    },
+    community: {
+      id: `yg-${year}`,
+      slug,
+      title: `Class of ${year}`,
+      description: `Official year group for the Class of ${year} — alumni of the Department of Nutrition and Food Science, University of Ghana.`,
+      tags: ["Alumni", `Class of ${year}`, "Year Group"],
+      category: "year-groups",
+      image: "",
+      coverMode: "gradient",
+      year,
+      hostName: "Year group",
+      hostDisplayName: "Year group",
+      hostAvatar: "",
+      location: "University of Ghana, Legon · NFS Alumni",
+      joinStatus: "Open To Join",
+      longDescription: `Official year group for the Class of ${year} — alumni of the Department of Nutrition and Food Science, University of Ghana.`,
+      memberCount: 0,
+      isJoined: false,
+      isLive: false,
+      liveLabel: null,
+      eventSlugs: [],
+      members: [],
+      isYearGroup: true,
+      settings: {
+        fullName: `Class of ${year}`,
+        handle: `@class-of-${year}`,
+        about: `Official year group for the Class of ${year}.`,
+        location: "University of Ghana, Legon",
+      },
+    },
+  };
+}
+
+/** Create year-group + community FeatureRecords when a member has a class year with no matching records. */
+export async function ensureYearGroupRecords(classYear: unknown, yearGroupSlug?: unknown) {
+  const year = Number(classYear) || Number(String(yearGroupSlug || "").match(/^class-of-(\d{4})$/i)?.[1] || 0);
+  if (!Number.isFinite(year) || year < 1960 || year > new Date().getFullYear() + 6) return null;
+  const slug = String(yearGroupSlug || `class-of-${year}`).toLowerCase();
+  const seed = yearGroupSeedData(year);
+  const [yearRecord, communityRecord] = await Promise.all([
+    FeatureRecord.findOneAndUpdate(
+      { feature: "year-groups", kind: "item", slug },
+      { $setOnInsert: { feature: "year-groups", kind: "item", slug, data: { ...seed.yearGroup, slug, year, communitySlug: slug } } },
+      { upsert: true, new: true, setDefaultsOnInsert: true },
+    ),
+    FeatureRecord.findOneAndUpdate(
+      { feature: "community", kind: "item", slug },
+      { $setOnInsert: { feature: "community", kind: "item", slug, data: { ...seed.community, slug, year } } },
+      { upsert: true, new: true, setDefaultsOnInsert: true },
+    ),
+  ]);
+  return { yearRecord, communityRecord, year, slug };
 }
 
 async function loadYearGroupBundle(user: any) {
@@ -210,11 +355,23 @@ async function loadYearGroupBundle(user: any) {
   if (!yearRecord && user.classYear) {
     yearRecord = yearGroups.find((item) => Number(item.data?.year) === Number(user.classYear)) || null;
   }
+  if (!yearRecord && (user.classYear || user.yearGroupSlug)) {
+    const created = await ensureYearGroupRecords(user.classYear, user.yearGroupSlug);
+    yearRecord = created?.yearRecord || null;
+    if (yearRecord && !user.yearGroupSlug) {
+      await User.updateOne({ _id: user._id }, { $set: { yearGroupSlug: created.slug } });
+      user.yearGroupSlug = created.slug;
+    }
+  }
   if (!yearRecord) return null;
 
   const yearGroup = presentRecord(yearRecord);
   const communitySlug = yearGroup.communitySlug || yearGroup.slug;
-  const communityRecord = await FeatureRecord.findOne({ feature: "community", kind: "item", slug: communitySlug });
+  let communityRecord = await FeatureRecord.findOne({ feature: "community", kind: "item", slug: communitySlug });
+  if (!communityRecord) {
+    const created = await ensureYearGroupRecords(yearGroup.year || user.classYear, communitySlug);
+    communityRecord = created?.communityRecord || null;
+  }
   if (!communityRecord) {
     return { yearGroup, community: null, membership: { member: null, isLeader: false, role: "Member" }, upcomingEvents: [] };
   }
@@ -225,8 +382,19 @@ async function loadYearGroupBundle(user: any) {
     : [];
   const bySlug = new Map(eventRecords.map((item) => [item.slug, presentRecord(item)]));
   const upcomingEvents = eventSlugs.map((slug: string) => bySlug.get(slug)).filter(Boolean);
-  const members = await enrichMembers(Array.isArray(community.members) ? community.members : []);
+  const members = await membersForYearGroup(yearGroup, community);
   community.members = members;
+  community.memberCount = members.length;
+  if (Number(communityRecord.data?.memberCount || 0) !== members.length) {
+    await FeatureRecord.updateOne(
+      { _id: communityRecord._id },
+      { $set: { "data.memberCount": members.length, "data.members": [] } },
+    );
+    await FeatureRecord.updateOne(
+      { _id: yearRecord._id },
+      { $set: { "data.memberCount": members.length, "data.members": members.length } },
+    );
+  }
   const membership = resolveMembership(user, community, yearGroup);
   const yearText = String(yearGroup.year || "");
   const supportRecords = await FeatureRecord.find({
@@ -304,9 +472,11 @@ async function loadCommunityCircles(user: any, yearGroupBundle: any) {
   for (const record of records) {
     const card = communityCard(record);
     if (card.slug === yearSlug) {
+      const liveMembers = yearGroupBundle?.community?.members || [];
       circles.push({
         ...card,
-        members: yearGroupBundle?.community?.members || [],
+        members: liveMembers,
+        memberCount: Number(yearGroupBundle?.community?.memberCount || liveMembers.length || card.memberCount || 0),
         automatic: true,
         isYearGroup: true,
       });
@@ -473,6 +643,14 @@ export class DashboardController {
 
       const yearGroupBundle = await loadYearGroupBundle(user);
       const { circles, directory, groupSlugs } = await loadCommunityCircles(user, yearGroupBundle);
+      const managedSlugs = (Array.isArray(user.managedCommunitySlugs) ? user.managedCommunitySlugs : []).map((slug: string) => String(slug)).filter(Boolean);
+      const managedRecords = managedSlugs.length
+        ? await FeatureRecord.find({ feature: "community", kind: "item", slug: { $in: managedSlugs } })
+        : [];
+      const managedCommunities = managedRecords.map((record) => {
+        const card = communityCard(record);
+        return { ...card, isAdmin: true, members: Array.isArray(record.data?.members) ? record.data.members : [] };
+      });
       const [savedInteractions, threadMessages] = await Promise.all([
         Interaction.find({ actorId: user._id, action: "bookmark" }).sort({ createdAt: -1 }).limit(40).lean(),
         Interaction.find({
@@ -544,11 +722,22 @@ export class DashboardController {
           membership: yearGroupBundle?.membership || null,
           circles,
           directory,
+          managedCommunities,
+          managedCommunitySlugs: managedSlugs,
           notificationPrefs: prefs,
           online: onlineUsers.map((person: any) => ({
             handle: person.handle || "",
             name: [person.firstname, person.lastname].filter(Boolean).join(" "),
           })),
+          mentor: await loadMentorCard(user),
+          mentorshipRequests: user.mentorSlug
+            ? (await Interaction.find({ feature: "mentors", action: "requests", targetSlug: user.mentorSlug }).sort({ createdAt: -1 }).limit(40).lean()).map((item: any) => ({
+              id: String(item._id),
+              createdAt: item.createdAt,
+              status: item.status || "NEW",
+              ...(item.payload || {}),
+            }))
+            : [],
           notifications: buildNotices({
             user,
             prefs,
@@ -682,14 +871,23 @@ export class DashboardController {
       const currentUser = req["currentUser"];
       const user = await User.findById(currentUser.id).select("-password -otp -__v");
       if (!user) return res.status(404).json({ status: false, message: "User not found" });
+      const managed = new Set((Array.isArray(user.managedCommunitySlugs) ? user.managedCommunitySlugs : []).map((slug: string) => String(slug)));
+      const requestedSlug = String(req.body?.slug || "").trim();
       const bundle = await loadYearGroupBundle(user);
-      if (!bundle?.community) return res.status(404).json({ status: false, message: "No year group community found" });
-      if (!bundle.membership?.isLeader) return res.status(403).json({ status: false, message: "Only group leaders can update settings" });
+      const yearSlug = String(bundle?.community?.slug || "");
+      const slug = requestedSlug || yearSlug;
+      if (!slug) return res.status(404).json({ status: false, message: "No community found" });
 
-      const record = await FeatureRecord.findOne({ feature: "community", kind: "item", slug: bundle.community.slug });
+      const isYearLeader = Boolean(bundle?.membership?.isLeader && slug === yearSlug);
+      const isManagedAdmin = managed.has(slug);
+      if (!isYearLeader && !isManagedAdmin) {
+        return res.status(403).json({ status: false, message: "Only community admins can update settings" });
+      }
+
+      const record = await FeatureRecord.findOne({ feature: "community", kind: "item", slug });
       if (!record) return res.status(404).json({ status: false, message: "Community not found" });
 
-      const allowed = ["settings", "hostName", "hostDisplayName", "hostAvatar", "location", "longDescription", "description", "image", "joinStatus"];
+      const allowed = ["settings", "hostName", "hostDisplayName", "hostAvatar", "location", "longDescription", "description", "image", "joinStatus", "coverMode", "eventSlugs"];
       const next = { ...(record.data || {}) };
       allowed.forEach((key) => {
         if (req.body[key] !== undefined) next[key] = req.body[key];
@@ -697,18 +895,30 @@ export class DashboardController {
       if (req.body.settings && typeof req.body.settings === "object") {
         next.settings = { ...(record.data?.settings || {}), ...req.body.settings };
       }
+      if (req.body.image !== undefined) {
+        const image = String(req.body.image || "").trim();
+        next.image = image;
+        next.coverMode = image ? "image" : "gradient";
+      }
       record.data = next;
       record.markModified("data");
       await record.save();
       const community = presentRecord(record);
+      if (slug === yearSlug) {
+        return res.json({
+          status: true,
+          message: "Community settings updated",
+          response: {
+            community: { ...community, upcomingEvents: bundle?.upcomingEvents || [] },
+            membership: bundle?.membership,
+            yearGroup: bundle?.yearGroup,
+          },
+        });
+      }
       return res.json({
         status: true,
         message: "Community settings updated",
-        response: {
-          community: { ...community, upcomingEvents: bundle.upcomingEvents },
-          membership: bundle.membership,
-          yearGroup: bundle.yearGroup,
-        },
+        response: { community, membership: { isLeader: true, role: "Admin" } },
       });
     } catch (error) {
       return res.status(500).json({ status: false, message: "System error" });
@@ -939,4 +1149,293 @@ export class DashboardController {
       return res.status(500).json({ status: false, message: "System error" });
     }
   }
+
+  static async updateMentorProfile(req: Request, res: Response) {
+    try {
+      const userId = req["currentUser"]?.id;
+      const user = await User.findById(userId).select("-password -otp -__v");
+      if (!user) return res.status(404).json({ status: false, message: "User not found" });
+      const graduated = graduatedYear(user.classYear);
+      const isAlumni = user.role === Roles.ALUMNI || Boolean(user.alsoAlumni) || graduated;
+      if (!isAlumni) {
+        return res.status(400).json({
+          status: false,
+          message: "Mentorship listing is for alumni. Set your class year or alumni status under Account first.",
+        });
+      }
+
+      const available = Boolean(req.body?.mentorshipAvailable);
+      const availability = String(req.body?.mentorAvailability || user.mentorAvailability || "2 slots/month").trim().slice(0, 120);
+      const name = [user.firstname, user.lastname].filter(Boolean).join(" ") || "Alumni mentor";
+      const slug = String(user.mentorSlug || user.handle || `mentor-${String(user._id).slice(-8)}`)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "") || `mentor-${String(user._id).slice(-8)}`;
+      const focusAreas = Array.isArray(req.body?.focusAreas)
+        ? req.body.focusAreas.map((item: any) => String(item).trim()).filter(Boolean).slice(0, 12)
+        : [];
+      const payload = {
+        title: name,
+        name,
+        slug,
+        email: user.email,
+        headline: user.headline || "",
+        bio: user.bio || "",
+        program: user.program || "",
+        classYear: user.classYear || null,
+        company: user.organisation || "",
+        location: user.location || "",
+        avatar: user.profileImage || "",
+        image: user.profileImage || "",
+        availability,
+        mentorshipAvailable: available,
+        focusAreas,
+        expertise: focusAreas,
+        rating: 5,
+        menteeCount: Number((user as any).menteeCount || 0),
+        userId: String(user._id),
+      };
+
+      if (available) {
+        await FeatureRecord.updateOne(
+          { feature: "mentors", kind: "item", slug },
+          { $set: { feature: "mentors", kind: "item", slug, data: payload } },
+          { upsert: true },
+        );
+        const profileSlug = String(user.handle || slug).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || slug;
+        const existingProfile = await FeatureRecord.findOne({ feature: "alumni-profiles", kind: "item", slug: profileSlug }).lean();
+        await FeatureRecord.updateOne(
+          { feature: "alumni-profiles", kind: "item", slug: profileSlug },
+          {
+            $set: {
+              feature: "alumni-profiles",
+              kind: "item",
+              slug: profileSlug,
+              data: {
+                ...(existingProfile?.data || {}),
+                ...payload,
+                mentorshipAvailable: true,
+                slug: profileSlug,
+              },
+            },
+          },
+          { upsert: true },
+        );
+      } else if (user.mentorSlug || slug) {
+        await FeatureRecord.updateOne(
+          { feature: "mentors", kind: "item", slug: user.mentorSlug || slug },
+          { $set: { "data.mentorshipAvailable": false, "data.availability": "Unavailable" } },
+        );
+      }
+
+      await User.updateOne(
+        { _id: user._id },
+        {
+          $set: {
+            mentorshipAvailable: available,
+            mentorSlug: available ? slug : (user.mentorSlug || slug),
+            mentorAvailability: availability,
+            alsoAlumni: true,
+            ...(graduated && user.role !== Roles.ADMIN ? { role: Roles.ALUMNI } : {}),
+          },
+        },
+      );
+
+      const refreshed = await User.findById(user._id).select("-password -otp -__v").lean();
+      const requests = await Interaction.find({
+        feature: "mentors",
+        action: "requests",
+        targetSlug: refreshed?.mentorSlug || slug,
+      }).sort({ createdAt: -1 }).limit(40).lean();
+
+      return res.json({
+        status: true,
+        message: available ? "You are listed as a mentor" : "Mentorship listing paused",
+        response: {
+          user: refreshed,
+          mentor: await loadMentorCard(refreshed),
+          mentorshipRequests: requests.map((item: any) => ({
+            id: String(item._id),
+            createdAt: item.createdAt,
+            status: item.status || "NEW",
+            ...(item.payload || {}),
+          })),
+        },
+      });
+    } catch (error) {
+      console.error("[dashboard/me/mentor]", error);
+      return res.status(500).json({
+        status: false,
+        message: error instanceof Error ? error.message : "Unable to update mentorship settings",
+      });
+    }
+  }
+
+  static async listMyPosts(req: Request, res: Response) {
+    try {
+      const userId = req["currentUser"]?.id;
+      const posts = await Interaction.find({
+        actorId: userId,
+        action: { $in: ["submissions", "tips", "posts"] },
+      }).sort({ createdAt: -1 }).limit(100).lean();
+      const publishedSlugs = posts
+        .map((item: any) => item.payload?.publishedSlug || (item.status === "PUBLISHED" ? item.targetSlug : ""))
+        .filter(Boolean);
+      const analyticsRows = publishedSlugs.length
+        ? await Interaction.aggregate([
+          { $match: { targetSlug: { $in: publishedSlugs }, action: { $in: ["view", "like", "comments", "rsvp", "applications"] } } },
+          { $group: { _id: { slug: "$targetSlug", action: "$action" }, count: { $sum: 1 } } },
+        ])
+        : [];
+      const analytics = new Map<string, any>();
+      analyticsRows.forEach((row: any) => {
+        const key = String(row._id.slug);
+        const current = analytics.get(key) || { views: 0, likes: 0, comments: 0, applications: 0, rsvp: 0 };
+        if (row._id.action === "view") current.views = row.count;
+        if (row._id.action === "like") current.likes = row.count;
+        if (row._id.action === "comments") current.comments = row.count;
+        if (row._id.action === "applications") current.applications = row.count;
+        if (row._id.action === "rsvp") current.rsvp = row.count;
+        analytics.set(key, current);
+      });
+      return res.json({
+        status: true,
+        response: posts.map((item: any) => {
+          const publishedSlug = item.payload?.publishedSlug || (item.status === "PUBLISHED" ? item.targetSlug : "");
+          return {
+            id: String(item._id),
+            feature: item.feature,
+            action: item.action,
+            status: item.status || "NEW",
+            targetSlug: item.targetSlug,
+            payload: item.payload || {},
+            note: item.note || "",
+            createdAt: item.createdAt,
+            updatedAt: item.updatedAt,
+            publishedSlug,
+            analytics: publishedSlug ? (analytics.get(publishedSlug) || { views: 0, likes: 0, comments: 0, applications: 0, rsvp: 0 }) : null,
+          };
+        }),
+      });
+    } catch (error) {
+      return res.status(500).json({ status: false, message: "Unable to load your posts" });
+    }
+  }
+
+  static async saveMyPost(req: Request, res: Response) {
+    try {
+      const userId = req["currentUser"]?.id;
+      const user = await User.findById(userId).select("firstname lastname email");
+      if (!user) return res.status(404).json({ status: false, message: "User not found" });
+      const feature = String(req.body?.feature || "").trim();
+      const action = String(req.body?.action || "submissions").trim();
+      if (!feature) return res.status(400).json({ status: false, message: "Choose a section for this post" });
+      const title = String(req.body?.title || "").trim();
+      if (!title) return res.status(400).json({ status: false, message: "Add a title" });
+      const payload = {
+        fullName: [user.firstname, user.lastname].filter(Boolean).join(" "),
+        email: user.email,
+        title,
+        details: String(req.body?.details || req.body?.description || "").trim(),
+        description: String(req.body?.details || req.body?.description || "").trim(),
+        category: String(req.body?.category || "").trim(),
+        company: String(req.body?.company || "").trim(),
+        location: String(req.body?.location || "").trim(),
+        date: String(req.body?.date || "").trim(),
+        deadline: String(req.body?.deadline || "").trim(),
+        image: String(req.body?.image || "").trim(),
+        cover: String(req.body?.cover || req.body?.image || "").trim(),
+        fileUrl: String(req.body?.fileUrl || "").trim(),
+        fileName: String(req.body?.fileName || "").trim(),
+      };
+      const targetSlug = String(req.body?.slug || title)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 80) || `post-${Date.now().toString(36)}`;
+
+      const existingId = String(req.body?.id || "").trim();
+      let interaction: any = null;
+      if (existingId) {
+        interaction = await Interaction.findOne({ _id: existingId, actorId: userId });
+        if (!interaction) return res.status(404).json({ status: false, message: "Post not found" });
+        if (["PUBLISHED", "APPROVED"].includes(String(interaction.status || ""))) {
+          return res.status(400).json({ status: false, message: "Published posts can only be changed by an admin" });
+        }
+        interaction.feature = feature;
+        interaction.action = action;
+        interaction.targetSlug = targetSlug;
+        interaction.payload = { ...(interaction.payload || {}), ...payload };
+        interaction.status = "NEW";
+        interaction.note = "";
+        await interaction.save();
+      } else {
+        interaction = await Interaction.create({
+          feature,
+          action,
+          targetSlug,
+          actorId: userId,
+          payload,
+          status: "NEW",
+        });
+      }
+      return res.json({
+        status: true,
+        message: existingId ? "Post updated and sent for review" : "Post submitted for review",
+        response: {
+          id: String(interaction._id),
+          feature: interaction.feature,
+          action: interaction.action,
+          status: interaction.status,
+          targetSlug: interaction.targetSlug,
+          payload: interaction.payload,
+          createdAt: interaction.createdAt,
+          updatedAt: interaction.updatedAt,
+        },
+      });
+    } catch (error) {
+      return res.status(500).json({ status: false, message: "Unable to save that post" });
+    }
+  }
+
+  static async deleteMyPost(req: Request, res: Response) {
+    try {
+      const userId = req["currentUser"]?.id;
+      const interaction = await Interaction.findOne({ _id: req.params.id, actorId: userId });
+      if (!interaction) return res.status(404).json({ status: false, message: "Post not found" });
+      if (String(interaction.status) === "PUBLISHED") {
+        return res.status(400).json({ status: false, message: "Published posts must be archived by an admin" });
+      }
+      await Interaction.deleteOne({ _id: interaction._id });
+      return res.json({ status: true, message: "Post deleted" });
+    } catch (error) {
+      return res.status(500).json({ status: false, message: "Unable to delete that post" });
+    }
+  }
+}
+
+async function loadMentorCard(user: any) {
+  if (!user) return null;
+  const slug = user.mentorSlug || "";
+  const record = slug
+    ? await FeatureRecord.findOne({ feature: "mentors", kind: "item", slug })
+    : await FeatureRecord.findOne({ feature: "mentors", kind: "item", "data.email": user.email });
+  if (!record && !user.mentorshipAvailable) {
+    return {
+      mentorshipAvailable: false,
+      availability: user.mentorAvailability || "2 slots/month",
+      slug: "",
+    };
+  }
+  const data = record?.data || {};
+  return {
+    mentorshipAvailable: Boolean(user.mentorshipAvailable ?? data.mentorshipAvailable),
+    availability: user.mentorAvailability || data.availability || "2 slots/month",
+    slug: record?.slug || slug || "",
+    name: data.name || [user.firstname, user.lastname].filter(Boolean).join(" "),
+    headline: data.headline || user.headline || "",
+    focusAreas: Array.isArray(data.focusAreas) ? data.focusAreas : (Array.isArray(data.expertise) ? data.expertise : []),
+    menteeCount: Number(data.menteeCount || 0),
+    rating: Number(data.rating || 0),
+  };
 }

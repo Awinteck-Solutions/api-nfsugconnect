@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import FeatureRecord from "../schema/feature-record.schema";
 import Interaction from "../schema/interaction.schema";
+import User from "../../auth/schema/user.schema";
 import { featureDefinitions } from "../feature.registry";
 import { sendMail } from "../../../helpers/emailer";
 import {
@@ -8,6 +9,35 @@ import {
   BroadcastAudience,
   isBroadcastable,
 } from "../../../helpers/mail/broadcast.service";
+
+function cvSnapshot(user: any) {
+  if (!user) return null;
+  return {
+    firstname: user.firstname || "",
+    lastname: user.lastname || "",
+    email: user.email || "",
+    phoneNumber: user.phoneNumber || "",
+    headline: user.headline || "",
+    bio: user.bio || "",
+    location: user.location || "",
+    organisation: user.organisation || "",
+    industry: user.industry || "",
+    address: user.address || "",
+    city: user.city || "",
+    country: user.country || "",
+    program: user.program || "",
+    classYear: user.classYear || null,
+    skills: Array.isArray(user.skills) ? user.skills : [],
+    education: Array.isArray(user.education) ? user.education : [],
+    experience: Array.isArray(user.experience) ? user.experience : [],
+    achievements: Array.isArray(user.achievements) ? user.achievements : [],
+    certifications: Array.isArray(user.certifications) ? user.certifications : [],
+    languages: Array.isArray(user.languages) ? user.languages : [],
+    socials: user.socials || {},
+    cvTemplate: user.cvTemplate || "classic",
+    profileImage: user.profileImage || "",
+  };
+}
 
 function safeMail(promise: Promise<any>) {
   return promise.catch((err) => {
@@ -64,7 +94,7 @@ async function notifyActionMails(
           applicantName: actorName(body, user),
           applicantEmail: email,
           phone: body?.phone || "",
-          notes: body?.coverLetter || body?.message || body?.notes || "",
+          notes: body?.coverLetter || body?.message || body?.notes || body?.note || "",
         })
       );
     }
@@ -205,6 +235,95 @@ function present(record: any) {
   };
 }
 
+function isYearGroupItem(item: any) {
+  return Boolean(item?.isYearGroup) || item?.category === "year-groups" || /^class-of-\d{4}$/i.test(String(item?.slug || ""));
+}
+
+async function attachLiveMemberCounts(items: any[]) {
+  if (!items.length) return items;
+  const yearSlugs = new Set<string>();
+  const years = new Set<number>();
+  const openSlugs: string[] = [];
+  items.forEach((item) => {
+    if (isYearGroupItem(item)) {
+      const year = Number(item.year) || Number(String(item.slug || "").match(/^class-of-(\d{4})$/i)?.[1] || 0);
+      const slug = String(item.slug || (year ? `class-of-${year}` : ""));
+      if (slug) yearSlugs.add(slug);
+      if (year) years.add(year);
+    } else if (item.slug) {
+      openSlugs.push(String(item.slug));
+    }
+  });
+
+  const yearCount = new Map<string, number>();
+  if (yearSlugs.size || years.size) {
+    const users = await User.find({
+      status: { $ne: "DEACTIVE" },
+      $or: [
+        ...(years.size ? [{ classYear: { $in: Array.from(years) } }] : []),
+        ...(yearSlugs.size ? [{ yearGroupSlug: { $in: Array.from(yearSlugs) } }] : []),
+      ],
+    }).select("classYear yearGroupSlug").lean();
+    users.forEach((user: any) => {
+      const keys = new Set<string>();
+      if (user.classYear) keys.add(`class-of-${user.classYear}`);
+      if (user.yearGroupSlug) keys.add(String(user.yearGroupSlug));
+      keys.forEach((key) => yearCount.set(key, (yearCount.get(key) || 0) + 1));
+    });
+  }
+
+  const openCount = new Map<string, number>();
+  if (openSlugs.length) {
+    const joined = await User.aggregate([
+      { $match: { status: { $ne: "DEACTIVE" }, communitySlugs: { $in: openSlugs } } },
+      { $unwind: "$communitySlugs" },
+      { $match: { communitySlugs: { $in: openSlugs } } },
+      { $group: { _id: "$communitySlugs", count: { $sum: 1 } } },
+    ]);
+    joined.forEach((row: any) => openCount.set(String(row._id), Number(row.count || 0)));
+  }
+
+  const next = items.map((item) => {
+    if (isYearGroupItem(item)) {
+      const year = Number(item.year) || Number(String(item.slug || "").match(/^class-of-(\d{4})$/i)?.[1] || 0);
+      const slug = String(item.slug || (year ? `class-of-${year}` : ""));
+      const count = yearCount.get(slug) || (year ? yearCount.get(`class-of-${year}`) : 0) || 0;
+      return { ...item, memberCount: count, members: count };
+    }
+    const joined = openCount.get(String(item.slug || "")) || 0;
+    const seeded = Array.isArray(item.members) ? item.members.length : 0;
+    return { ...item, memberCount: Math.max(Number(item.memberCount || 0), joined, seeded) };
+  });
+
+  // Persist live counts so catalog/detail caches and public surfaces stay in sync
+  await Promise.all(
+    next.map(async (item) => {
+      const slug = String(item.slug || "");
+      if (!slug) return;
+      const count = Number(item.memberCount || 0);
+      const yearGroup = isYearGroupItem(item);
+      try {
+        await FeatureRecord.updateOne(
+          { feature: "community", kind: "item", slug },
+          { $set: yearGroup
+            ? { "data.memberCount": count, "data.members": count }
+            : { "data.memberCount": count } },
+        );
+        if (yearGroup) {
+          await FeatureRecord.updateOne(
+            { feature: "year-groups", kind: "item", slug },
+            { $set: { "data.memberCount": count, "data.members": count } },
+          );
+        }
+      } catch {
+        /* non-blocking */
+      }
+    }),
+  );
+
+  return next;
+}
+
 const computedKeys = [
   "id",
   "_id",
@@ -289,6 +408,9 @@ export class FeatureController {
         if (!value) return;
         response = response.filter((item) => String(item[key] || "").toLowerCase() === String(value).toLowerCase());
       });
+      if (feature === "community" || feature === "year-groups") {
+        response = await attachLiveMemberCounts(response);
+      }
       return res.json({
         status: true,
         message: `${feature} loaded`,
@@ -305,7 +427,88 @@ export class FeatureController {
     try {
       const record = await FeatureRecord.findOne({ feature, kind: "item", slug: req.params.slug });
       if (!record || (isDraft(record) && !wantsDrafts(req))) return res.status(404).json({ status: false, message: "Not found" });
-      return res.json({ status: true, message: `${feature} loaded`, response: present(record) });
+      const response: any = present(record);
+      if (feature === "community" || feature === "year-groups") {
+        const year = Number(response.year) || Number(String(response.slug || "").match(/^class-of-(\d{4})$/i)?.[1]) || null;
+        const slug = String(response.slug || "");
+        if (response.isYearGroup || year || /^class-of-\d{4}$/i.test(slug)) {
+          const query: any = { status: { $ne: "DEACTIVE" } };
+          if (slug && year) query.$or = [{ yearGroupSlug: slug }, { classYear: year }];
+          else if (slug) query.yearGroupSlug = slug;
+          else if (year) query.classYear = year;
+          const users = await User.find(query)
+            .select("firstname lastname email handle headline bio location organisation program profileImage classYear hidePersonalDetails role")
+            .limit(5000)
+            .lean();
+          const fromUsers = users.map((user: any) => {
+            const name = [user.firstname, user.lastname].filter(Boolean).join(" ");
+            if (user.hidePersonalDetails) {
+              return {
+                id: String(user._id),
+                name,
+                slug: user.handle || String(user._id),
+                handle: user.handle || "",
+                avatar: user.profileImage || "",
+                image: user.profileImage || "",
+                profileImage: user.profileImage || "",
+                classYear: user.classYear || year,
+                hidePersonalDetails: true,
+                role: "Member",
+              };
+            }
+            return {
+              id: String(user._id),
+              name,
+              slug: user.handle || String(user._id),
+              handle: user.handle || "",
+              email: user.email,
+              headline: user.headline || "",
+              bio: user.bio || "",
+              location: user.location || "",
+              organisation: user.organisation || "",
+              program: user.program || "",
+              avatar: user.profileImage || "",
+              image: user.profileImage || "",
+              profileImage: user.profileImage || "",
+              classYear: user.classYear || year,
+              role: user.role === "ALUMNI" ? "Alumni" : "Student",
+              hidePersonalDetails: false,
+            };
+          });
+          const seeded = Array.isArray(response.members) ? response.members : [];
+          const seen = new Set<string>();
+          const members: any[] = [];
+          for (const member of [...fromUsers, ...seeded]) {
+            const key = String(member.email || member.handle || member.name || member.id || "").trim().toLowerCase();
+            if (!key || seen.has(key)) continue;
+            seen.add(key);
+            members.push(member);
+          }
+          response.members = members;
+          response.memberCount = members.length;
+          if (!Array.isArray(response.messages)) response.messages = [];
+          const count = members.length;
+          await FeatureRecord.updateOne(
+            { _id: record._id },
+            { $set: {
+              "data.memberCount": count,
+              ...(feature === "year-groups" ? { "data.members": count } : {}),
+            } },
+          );
+          if (feature === "community") {
+            await FeatureRecord.updateOne(
+              { feature: "year-groups", kind: "item", slug },
+              { $set: { "data.memberCount": count, "data.members": count } },
+            );
+          } else if (feature === "year-groups") {
+            await FeatureRecord.updateOne(
+              { feature: "community", kind: "item", slug },
+              { $set: { "data.memberCount": count, "data.members": count } },
+            );
+          }
+        }
+      }
+      return res.json({ status: true, message: `${feature} loaded`, response });
     } catch (error) {
       return res.status(500).json({ status: false, message: "System error" });
     }
@@ -338,7 +541,7 @@ export class FeatureController {
 
   static async create(feature: string, req: Request, res: Response) {
     try {
-      const slug = slugify(req.body.slug || req.body.title || req.body.name || req.body.id);
+      const slug = slugify(req.body.slug || req.body.title || req.body.name || (req.body.year ? `class-of-${req.body.year}` : "") || req.body.id);
       const record = await FeatureRecord.findOneAndUpdate(
         { feature, kind: "item", slug },
         { data: recordData(req.body) },
@@ -453,6 +656,16 @@ export class FeatureController {
       }
 
       if (record && action === "join") {
+        const yearGroup = feature === "year-groups"
+          || Boolean(record.data?.isYearGroup)
+          || record.data?.category === "year-groups"
+          || /^class-of-\d{4}$/i.test(String(record.slug || ""));
+        if (yearGroup) {
+          return res.status(400).json({
+            status: false,
+            message: "Year groups are assigned automatically from your class year",
+          });
+        }
         record.data.joined = true;
         record.data.isJoined = true;
         record.data.joinStatus = "Joined";
@@ -462,15 +675,34 @@ export class FeatureController {
         await record.save();
       }
 
+      const targetSlug = req.params.slug === "new" || req.params.slug === "_"
+        ? String(req.body?.slug || req.body?.title || action || "submission")
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 80) || action
+        : req.params.slug;
+
+      const payload: any = { ...(req.body || {}) };
+      if (feature === "jobs" && action === "applications" && payload.includeCv !== false && req["currentUser"]?.id) {
+        const applicant = await User.findById(req["currentUser"].id).select(
+          "firstname lastname email phoneNumber headline bio location organisation industry address city country program classYear skills education experience achievements certifications languages socials cvTemplate profileImage"
+        ).lean();
+        payload.cv = payload.cv || cvSnapshot(applicant);
+        payload.cvAttached = Boolean(payload.cv);
+        if (!payload.coverLetter && payload.note) payload.coverLetter = payload.note;
+      }
+
       const interaction = await Interaction.create({
         feature,
         action,
-        targetSlug: req.params.slug,
+        targetSlug,
         actorId: req["currentUser"]?.id || null,
-        payload: req.body || {},
+        payload,
+        status: ["submissions", "tips", "applications", "enquiries", "requests"].includes(action) ? "NEW" : undefined,
       });
 
-      await notifyActionMails(feature, action, record, req.body || {}, req["currentUser"]);
+      await notifyActionMails(feature, action, record, payload, req["currentUser"]);
 
       return res.status(201).json({
         status: true,
