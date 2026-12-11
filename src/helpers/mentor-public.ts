@@ -61,6 +61,31 @@ export function buildMentorPublicPayload(
   };
 }
 
+function ownedBy(record: any, user: any) {
+  const data = record?.data || {};
+  if (data.userId) return String(data.userId) === String(user._id);
+  return Boolean(user.email && data.email && String(data.email).toLowerCase() === String(user.email).toLowerCase());
+}
+
+/** The wanted slug if it is free or already this member's record; otherwise a member-specific variant. */
+async function slugForMember(feature: string, wanted: string, user: any) {
+  const existing = await FeatureRecord.findOne({ feature, kind: "item", slug: wanted }).lean();
+  if (!existing || ownedBy(existing, user)) return wanted;
+  const owned = await FeatureRecord.findOne({ feature, kind: "item", "data.userId": String(user._id) }).select("slug").lean();
+  if (owned) return (owned as any).slug;
+  return `${wanted}-${String(user._id).slice(-6)}`;
+}
+
+/** Removes the public mentor and alumni profile pages generated for a member. */
+export async function removeMemberPublicRecords(user: any) {
+  if (!user?._id) return;
+  await FeatureRecord.deleteMany({
+    feature: { $in: ["mentors", "alumni-profiles"] },
+    kind: "item",
+    "data.userId": String(user._id),
+  });
+}
+
 export async function syncMentorPublicRecords(
   user: any,
   extras: {
@@ -72,7 +97,8 @@ export async function syncMentorPublicRecords(
   if (!user?._id) return null;
   const payload = buildMentorPublicPayload(user, extras);
   const available = payload.mentorshipAvailable;
-  const slug = payload.slug;
+  const slug = await slugForMember("mentors", payload.slug, user);
+  payload.slug = slug;
 
   if (available) {
     await FeatureRecord.updateOne(
@@ -81,11 +107,14 @@ export async function syncMentorPublicRecords(
       { upsert: true },
     );
 
-    const profileSlug =
+    const profileSlug = await slugForMember(
+      "alumni-profiles",
       String(user.handle || slug)
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "-")
-        .replace(/^-+|-+$/g, "") || slug;
+        .replace(/^-+|-+$/g, "") || slug,
+      user,
+    );
     const existingProfile = await FeatureRecord.findOne({
       feature: "alumni-profiles",
       kind: "item",
@@ -110,7 +139,7 @@ export async function syncMentorPublicRecords(
     );
   } else if (user.mentorSlug || slug) {
     await FeatureRecord.updateOne(
-      { feature: "mentors", kind: "item", slug: user.mentorSlug || slug },
+      { feature: "mentors", kind: "item", slug: user.mentorSlug || slug, "data.userId": String(user._id) },
       { $set: { "data.mentorshipAvailable": false, "data.availability": "Unavailable" } },
     );
   }

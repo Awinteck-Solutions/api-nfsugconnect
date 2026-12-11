@@ -55,7 +55,7 @@ export function buildMailTemplate(id: MailTemplateId, data: MailTemplateData = {
   switch (id) {
     case "welcome": {
       const role = String(data.role || "member").toLowerCase();
-      const roleLabel = role === "alumni" ? "alumni" : role === "admin" ? "admin" : "student";
+      const roleLabel = ({ alumni: "alumni", admin: "admin", lecturer: "lecturer", partner: "partner", other: "member" } as Record<string, string>)[role] || "student";
       return {
         subject: `Welcome to ${brand.name}`,
         html: mailLayout({
@@ -503,7 +503,7 @@ export const MAIL_CATALOG: Array<{
   trigger: string;
   audience: string;
 }> = [
-  { id: "welcome", name: "Welcome / signup", trigger: "User registers (student, alumni, or admin)", audience: "New member" },
+  { id: "welcome", name: "Welcome / signup", trigger: "User registers (student, alumni, lecturer, partner, other, or admin)", audience: "New member" },
   { id: "otp", name: "Email verification OTP", trigger: "Signup or re-verify email", audience: "New / unverified member" },
   { id: "password-reset", name: "Password reset request", trigger: "Forgot password", audience: "Member" },
   { id: "password-reset-success", name: "Password reset success", trigger: "Password successfully changed", audience: "Member" },

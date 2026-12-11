@@ -1,7 +1,8 @@
 import { Request, Response } from "express";
 import * as jwt from "jsonwebtoken";
+import { OAuth2Client } from "google-auth-library";
 import { encrypt } from "../../../helpers/tokenizer";
-import { Roles } from "../enums/roles.enum";
+import { ACADEMIC_ROLES, MEMBER_ROLES, Roles } from "../enums/roles.enum";
 import { Status } from "../enums/status.enum";
 import { sendMail } from "../../../helpers/emailer";
 import User from "../schema/user.schema";
@@ -9,6 +10,22 @@ import getRandomInt from "../../../helpers/random";
 import { AccessService } from "../../access/services/access.service";
 
 const resetSecret = () => process.env.JWT_RESET_PASSWORD || process.env.JWT_SECRET || "";
+const googleClientId = () => String(process.env.GOOGLE_CLIENT_ID || "").trim();
+const googleClient = new OAuth2Client();
+
+function splitGoogleName(payload: { name?: string; given_name?: string; family_name?: string }) {
+  const given = String(payload.given_name || "").trim();
+  const family = String(payload.family_name || "").trim();
+  if (given || family) return { firstname: given || "Member", lastname: family || "" };
+  const parts = String(payload.name || "").trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return { firstname: "Member", lastname: "" };
+  return { firstname: parts[0], lastname: parts.slice(1).join(" ") };
+}
+
+/** Case-insensitive exact match, so accounts saved with mixed-case emails still resolve. */
+function emailPattern(email: string) {
+  return new RegExp(`^${String(email).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
+}
 
 function safeMail(promise: Promise<any>) {
   return promise.catch((err) => {
@@ -19,9 +36,7 @@ function safeMail(promise: Promise<any>) {
 export class AuthController {
   private static normalizeRole(role: string) {
     const requestedRole = String(role || Roles.STUDENT).toUpperCase();
-    return [Roles.STUDENT, Roles.ALUMNI, Roles.ADMIN].includes(requestedRole as Roles)
-      ? requestedRole
-      : Roles.STUDENT;
+    return MEMBER_ROLES.includes(requestedRole) ? requestedRole : Roles.STUDENT;
   }
 
   private static userPayload(user: any) {
@@ -30,9 +45,10 @@ export class AuthController {
     return safeUser;
   }
 
-  static async signup(req: Request, res: Response) {
+  static async signup(req: Request, res: Response, asAdmin = false) {
     try {
-      const { firstname, lastname, email, password, role, classYear, program, yearGroupSlug, alsoAlumni, handle } = req.body;
+      const { firstname, lastname, password, role, classYear, program, yearGroupSlug, alsoAlumni, handle, roleDetail, organisation } = req.body;
+      const email = String(req.body.email || "").trim().toLowerCase();
       if (!firstname || !lastname || !email || !password) {
         return res.status(400).json({
           status: false,
@@ -40,11 +56,19 @@ export class AuthController {
         });
       }
 
+      if (await User.exists({ email: emailPattern(email) })) {
+        return res.status(409).json({ status: false, message: "Email already registered" });
+      }
+
       const otp = getRandomInt(999, 9999);
       const encryptedPassword = await encrypt.encryptpass(password);
-      const normalizedRole = AuthController.normalizeRole(role);
-      const year = classYear ? Number(classYear) : null;
-      const graduated = Number.isFinite(year) && year > 0 && year <= new Date().getFullYear() && normalizedRole !== Roles.ADMIN;
+      const normalizedRole = asAdmin ? Roles.ADMIN : AuthController.normalizeRole(role);
+      const academic = ACADEMIC_ROLES.includes(normalizedRole);
+      const year = academic && classYear ? Number(classYear) : null;
+      const graduated = academic && Number.isFinite(year) && year > 0 && year <= new Date().getFullYear();
+      if (normalizedRole === Roles.OTHER && !String(roleDetail || "").trim()) {
+        return res.status(400).json({ status: false, message: "Please describe your role." });
+      }
 
       const user = await User.create({
         firstname,
@@ -53,10 +77,12 @@ export class AuthController {
         password: encryptedPassword,
         otp,
         role: graduated ? Roles.ALUMNI : normalizedRole,
+        roleDetail: String(roleDetail || "").trim().slice(0, 80),
+        organisation: String(organisation || "").trim().slice(0, 120),
         classYear: Number.isFinite(year) ? year : null,
-        program: program || null,
-        yearGroupSlug: yearGroupSlug || (year ? `class-of-${year}` : null),
-        alsoAlumni: Boolean(alsoAlumni) || normalizedRole === Roles.ALUMNI || graduated,
+        program: academic ? program || null : null,
+        yearGroupSlug: academic ? yearGroupSlug || (year ? `class-of-${year}` : null) : null,
+        alsoAlumni: academic && (Boolean(alsoAlumni) || normalizedRole === Roles.ALUMNI || graduated),
         handle: handle || null,
       });
 
@@ -93,7 +119,6 @@ export class AuthController {
         return res.status(duplicateEmail ? 409 : 400).json({
           status: false,
           message: duplicateEmail ? "Email already registered" : "Unsuccessful registration",
-          other: error,
         });
       }
       return res.status(500).json({ message: "Internal server error" });
@@ -106,12 +131,18 @@ export class AuthController {
       if (!email || !password) {
         return res.status(400).json({ message: " email and password required" });
       }
-      const user = await User.findOne({ email });
+      const user = await User.findOne({ email: emailPattern(email) });
       if (!user) {
         return res.status(404).json({ status: false, message: "User not found" });
       }
       if (user.status !== Status.ACTIVE) {
         return res.status(403).json({ status: false, message: "Account not active" });
+      }
+      if (!user.password) {
+        return res.status(400).json({
+          status: false,
+          message: "This account uses Google sign-in. Continue with Google instead.",
+        });
       }
 
       const passwordMatches = encrypt.comparepassword(user.password, password);
@@ -144,6 +175,91 @@ export class AuthController {
     }
   }
 
+  static async googleLogin(req: Request, res: Response) {
+    try {
+      const clientId = googleClientId();
+      if (!clientId) {
+        return res.status(500).json({ status: false, message: "Google sign-in is not configured" });
+      }
+
+      const idToken = String(req.body?.idToken || req.body?.credential || "").trim();
+      if (!idToken) {
+        return res.status(400).json({ status: false, message: "Google ID token is required" });
+      }
+
+      const ticket = await googleClient.verifyIdToken({ idToken, audience: clientId });
+      const payload = ticket.getPayload();
+      if (!payload?.sub || !payload.email) {
+        return res.status(401).json({ status: false, message: "Invalid Google credential" });
+      }
+      if (payload.email_verified === false) {
+        return res.status(401).json({ status: false, message: "Google email is not verified" });
+      }
+
+      const email = String(payload.email).trim().toLowerCase();
+      const googleId = String(payload.sub);
+      const { firstname, lastname } = splitGoogleName(payload);
+      const picture = String(payload.picture || "").trim();
+
+      let user = await User.findOne({ $or: [{ googleId }, { email }] });
+      let isNew = false;
+
+      if (user) {
+        if (user.status !== Status.ACTIVE) {
+          return res.status(403).json({ status: false, message: "Account not active" });
+        }
+        const updates: Record<string, any> = {};
+        if (!user.googleId) updates.googleId = googleId;
+        if (!user.firstname && firstname) updates.firstname = firstname;
+        if (!user.lastname && lastname) updates.lastname = lastname;
+        if (!user.profileImage && picture) updates.profileImage = picture;
+        if (Object.keys(updates).length) {
+          await User.updateOne({ _id: user._id }, { $set: updates });
+          user = await User.findById(user._id);
+        }
+      } else {
+        isNew = true;
+        user = await User.create({
+          email,
+          googleId,
+          firstname,
+          lastname,
+          profileImage: picture || null,
+          password: undefined,
+          role: Roles.STUDENT,
+          status: Status.ACTIVE,
+        });
+        safeMail(sendMail(user.email, "welcome", { firstname: user.firstname, role: user.role }));
+      }
+
+      const token = encrypt.generateToken({
+        id: user._id,
+        email: user.email,
+        firstname: user.firstname,
+        lastname: user.lastname,
+        role: user.role,
+      });
+      const access = await AccessService.forUser(user);
+      return res.status(isNew ? 201 : 200).json({
+        status: true,
+        message: isNew ? "Google account created" : "Login success",
+        response: {
+          ...AuthController.userPayload(user),
+          token,
+          permissions: access.permissions,
+          unrestricted: access.unrestricted,
+          adminRole: access.role,
+        },
+      });
+    } catch (error) {
+      console.error("[auth/google]", error);
+      return res.status(401).json({
+        status: false,
+        message: error instanceof Error ? error.message : "Unable to sign in with Google",
+      });
+    }
+  }
+
   static async adminLogin(req: Request, res: Response) {
     try {
       const { email, password } = req.body;
@@ -151,7 +267,7 @@ export class AuthController {
         return res.status(400).json({ status: false, message: "email and password required" });
       }
 
-      const user = await User.findOne({ email });
+      const user = await User.findOne({ email: emailPattern(email) });
       if (!user || user.role !== Roles.ADMIN) {
         return res.status(403).json({ status: false, message: "Admin access required" });
       }
@@ -195,7 +311,7 @@ export class AuthController {
         return res.status(400).json({ status: false, message: "Email is required" });
       }
 
-      const user = await User.findOne({ email });
+      const user = await User.findOne({ email: emailPattern(email) });
       // Always respond the same way to avoid email enumeration
       if (user) {
         const token = jwt.sign({ id: user._id, email: user.email, purpose: "reset" }, resetSecret(), {

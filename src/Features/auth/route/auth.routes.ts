@@ -5,6 +5,7 @@ import path = require("path");
 import { Roles } from "../enums/roles.enum";
 import { AuthController } from "../controllers/auth.controller";
 import { authentification } from "../../../middlewares/authentication.middleware";
+import { requirePermission } from "../../../middlewares/permission.middleware";
 import { Notification } from "../enums/notification.enum";
 import { upload } from "../../../helpers/uploader";
 
@@ -32,6 +33,12 @@ Router.post("/login",
     }
 );
 
+Router.post("/google",
+    (req: Request, res: Response) => {
+        AuthController.googleLogin(req, res)
+    }
+);
+
 Router.post("/admin/login",
     (req: Request, res: Response) => { 
         AuthController.adminLogin(req, res)
@@ -39,9 +46,11 @@ Router.post("/admin/login",
 );
 
 Router.post("/admin/register",
+    authentification,
+    requirePermission("admin-users", "create"),
     (req: Request, res: Response) => {
         req.body.role = Roles.ADMIN;
-        AuthController.signup(req, res)
+        AuthController.signup(req, res, true)
     }
 );
 

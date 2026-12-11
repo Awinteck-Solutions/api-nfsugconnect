@@ -7,8 +7,10 @@ import { AdminDataController } from "../controllers/admin-data.controller";
 import { UploadController, receiveFile, receiveImage } from "../controllers/upload.controller";
 import { authorization } from "../../../middlewares/authorization.middleware";
 import { Roles } from "../../auth/enums/roles.enum";
+import { validObjectId } from "../../../middlewares/object-id.middleware";
 
 const Router = express.Router();
+Router.param("id", validObjectId);
 
 Router.get("/access", authentification, (req: Request, res: Response) => {
   AccessController.session(req, res);
@@ -57,6 +59,9 @@ Router.delete("/submissions/:id", authentification, requirePermission("submissio
   AdminDataController.removeSubmission(req, res);
 });
 
+Router.get("/members/lookup", authentification, authorization([Roles.ADMIN]), (req: Request, res: Response) => {
+  AdminDataController.lookupMembers(req, res);
+});
 Router.get("/members", authentification, requirePermission("members", "read"), (req: Request, res: Response) => {
   AdminDataController.listMembers(req, res);
 });

@@ -1,6 +1,7 @@
 import Interaction from "../../Features/features/schema/interaction.schema";
 import User from "../../Features/auth/schema/user.schema";
 import { Status } from "../../Features/auth/enums/status.enum";
+import { MEMBER_ROLES } from "../../Features/auth/enums/roles.enum";
 import { sendMail, MailTemplateId } from "./emailer";
 import { brand } from "./layout";
 
@@ -120,7 +121,7 @@ export async function collectBroadcastRecipients(audience: BroadcastAudience = "
   if (audience === "members" || audience === "all") {
     const users = await User.find({
       status: Status.ACTIVE,
-      role: { $in: ["STUDENT", "ALUMNI"] },
+      role: { $in: MEMBER_ROLES },
       email: { $exists: true, $ne: "" },
     })
       .select("email")

@@ -5,6 +5,7 @@ const Schema = mongoose.Schema;
 const userSchema = new Schema({
     email: { type: String, required: true, unique: true, index: true},
     password: { type: String, required: false },
+    googleId: { type: String, sparse: true, unique: true },
     firstname: {type: String, default: null},
     lastname: {type: String, default: null},
     image: {type: String, default: null},
@@ -13,9 +14,10 @@ const userSchema = new Schema({
     otp: { type: String, required: false },
     role: {
         type: String,
-        enum : ['STUDENT','ALUMNI','ADMIN'],
+        enum : ['STUDENT','ALUMNI','LECTURER','PARTNER','OTHER','ADMIN'],
         default: 'STUDENT',
     },
+    roleDetail: { type: String, default: "" },
     classYear: { type: Number, default: null },
     program: { type: String, default: null },
     yearGroupSlug: { type: String, default: null },

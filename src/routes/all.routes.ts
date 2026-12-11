@@ -3,7 +3,6 @@ import path = require("path");
 
 import userRoutes from "../Features/auth/route/user.routes";
 import authRoutes from "../Features/auth/route/auth.routes";
-import accountsRoutes from '../Features/accounts/route/accounts.route';
 import dashboardRoutes from "../Features/dashboard/route/dashboard.routes";
 import siteContentRoutes from "../Features/site/route/site-content.routes";
 import siteCatalogRoutes from "../Features/site/route/site-catalog.routes";
@@ -38,7 +37,6 @@ Router.use("/content", siteCatalogRoutes);
 
 Router.use("/", featureRoutes);
 
-Router.use("/test", accountsRoutes);
  
 
 

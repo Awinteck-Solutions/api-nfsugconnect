@@ -9,6 +9,7 @@ import { upload } from "../../../helpers/uploader";
 import { authentification } from "../../../middlewares/authentication.middleware";
 import { authorization } from "../../../middlewares/authorization.middleware";
 import { UploadController, receiveFile, receiveImage } from "../../access/controllers/upload.controller";
+import { validObjectId } from "../../../middlewares/object-id.middleware";
 
 // Extend Express Request to include Multer's file property
 interface MulterRequest extends Request {
@@ -16,6 +17,7 @@ interface MulterRequest extends Request {
 }
 
 const Router = express.Router();
+Router.param("id", validObjectId);
  
 // DELETE ACCOUNT
 Router.delete("/delete-user/:id",

@@ -43,6 +43,7 @@ export class SiteContentController {
       });
       return res.status(201).json({ status: true, message: "Content created", response });
     } catch (error) {
+      if (error?.name === "ValidationError") return res.status(400).json({ status: false, message: "Status must be DRAFT or PUBLISHED" });
       return res.status(500).json({ status: false, message: "System error" });
     }
   }
@@ -66,6 +67,7 @@ export class SiteContentController {
       }
       return res.status(200).json({ status: true, message: "Content updated", response });
     } catch (error) {
+      if (error?.name === "ValidationError") return res.status(400).json({ status: false, message: "Status must be DRAFT or PUBLISHED" });
       return res.status(500).json({ status: false, message: "System error" });
     }
   }

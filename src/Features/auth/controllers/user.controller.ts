@@ -1,9 +1,11 @@
 import { Request, Response } from "express";
 import { UserResponse } from "../dto/user.dto";
 import { Status } from "../enums/status.enum";
+import { ACADEMIC_ROLES } from "../enums/roles.enum";
 import multer from "multer";
 import User from "../schema/user.schema";
 import { encrypt } from "../../../helpers/tokenizer";
+import { removeMemberPublicRecords } from "../../../helpers/mentor-public";
 
 // Extend Express Request to include Multer's file property
 interface MulterRequest extends Request {
@@ -12,6 +14,7 @@ interface MulterRequest extends Request {
 
 const SOCIAL_KEYS = ["linkedin", "twitter", "instagram", "facebook", "youtube", "tiktok", "website", "github", "whatsapp"];
 const TEXT_LIMITS: Record<string, number> = {
+  roleDetail: 80,
   firstname: 80,
   lastname: 80,
   phoneNumber: 40,
@@ -135,117 +138,54 @@ export class UserController {
   static async deleteUser(req: Request, res: Response) {
     try {
       const { id } = req.params;
-
-      User.deleteOne({_id:id})
-      .then((result) => {
-          return res.status(201).json({
-              status:true,
-              message: 'User delete success', 
-          });
-      }).catch((error) => {
-          return res.status(404).json({
-              status: false,
-              message: 'User delete failed',
-              other: error
-          });
-      })
-  
+      const requesterId = String(req["currentUser"]?.id || "");
+      if (requesterId !== String(id)) {
+        const requester = await User.findById(requesterId).select("role");
+        if (requester?.role !== "ADMIN") {
+          return res.status(403).json({ status: false, message: "You can only delete your own account" });
+        }
+      }
+      const user = await User.findByIdAndDelete(id);
+      if (!user) return res.status(404).json({ status: false, message: "User not found" });
+      await removeMemberPublicRecords(user);
+      return res.status(200).json({ status: true, message: "User delete success" });
     } catch (error) {
-      return res
-        .status(500)
-        .json({
-          success: false,
-          message: "Internal server error"
-        });
+      return res.status(500).json({ status: false, message: "Internal server error" });
     }
   }
 
   // GET ALL USERS
   static async getAllUsers(req: Request, res: Response) {
     try {
-      User.find()
-      .then((result) => {
-          return res.status(201).json({
-              status:true,
-              message: 'User success',
-              response: result,
-          });
-      }).catch((error) => {
-          return res.status(404).json({
-              status: false,
-              message: 'User failed',
-              other: error
-          });
-      })
+      const response = await User.find().select("-password -otp -__v");
+      return res.status(200).json({ status: true, message: "User success", response });
     } catch (error) {
-      return res
-        .status(500)
-        .json({
-          success: false,
-          message: "Internal server error"
-        });
+      return res.status(500).json({ status: false, message: "Internal server error" });
     }
   }
 
   // GET SINGLE USERS
   static async getOneUser(req: Request, res: Response) {
     try {
-      let { id } = req.params;
-      User.findOne({_id:id})
-        .then((response) => {
-            return res.status(201).json({
-                status:true,
-                message: 'User success', 
-                response
-            });
-        }).catch((error) => {
-            return res.status(404).json({
-                status: false,
-                message: 'User failed',
-                other: error
-            });
-        })
-
+      const response = await User.findById(req.params.id).select("-password -otp -__v");
+      if (!response) return res.status(404).json({ status: false, message: "User not found" });
+      return res.status(200).json({ status: true, message: "User success", response });
     } catch (error) {
-      return res
-        .status(500)
-        .json({
-          success: false,
-          message: "Internal server error"
-        });
+      return res.status(500).json({ status: false, message: "Internal server error" });
     }
   }
 
-  // GET ALL USERS
   static async updateUserStatus(req: Request, res: Response) {
     try {
-      let { id } = req.params;
-      let { status } = req.body;
-      User.findOneAndUpdate(
-        { _id: id }, 
-        { $set: { status } },
-        { new: true, runValidators: true }
-      )
-        .then((response) => {
-            return res.status(201).json({
-                status:true,
-              message: 'User success', 
-                response
-            });
-        }).catch((error) => {
-            return res.status(404).json({
-                status: false,
-                message: 'User failed',
-                other: error
-            });
-        })
+      const status = String(req.body?.status || "");
+      if (!["ACTIVE", "DEACTIVE"].includes(status)) {
+        return res.status(400).json({ status: false, message: "Status must be ACTIVE or DEACTIVE" });
+      }
+      const response = await User.findByIdAndUpdate(req.params.id, { $set: { status } }, { new: true }).select("-password -otp -__v");
+      if (!response) return res.status(404).json({ status: false, message: "User not found" });
+      return res.status(200).json({ status: true, message: "User success", response });
     } catch (error) {
-      return res
-        .status(500)
-        .json({
-          success: false,
-          message: "Internal server error"
-        });
+      return res.status(500).json({ status: false, message: "Internal server error" });
     }
   }
 
@@ -286,7 +226,7 @@ export class UserController {
       const existing = await User.findById(id).select("classYear role alsoAlumni yearGroupSlug");
       if (!existing) return res.status(404).json({ status: false, message: "User not found" });
       const yearLocked = Boolean(existing.classYear);
-      const allowedFields = ["firstname", "lastname", "phoneNumber", "profileImage", "classYear", "program", "yearGroupSlug", "handle", "alsoAlumni", "hidePersonalDetails", "headline", "bio", "location", "organisation", "interests", "socials", ...CV_PROFILE_FIELDS];
+      const allowedFields = ["firstname", "lastname", "phoneNumber", "profileImage", "classYear", "program", "yearGroupSlug", "handle", "alsoAlumni", "hidePersonalDetails", "roleDetail", "headline", "bio", "location", "organisation", "interests", "socials", ...CV_PROFILE_FIELDS];
       if (req.params.id) allowedFields.push("role", "status");
       const updates = { ...req.body };
       if (yearLocked && !req.params.id) {
@@ -339,9 +279,19 @@ export class UserController {
         user.profileImage = profileImage;
       }
 
+      if (typeof user.handle === "string") {
+        user.handle = user.handle.trim() || null;
+        const bare = String(user.handle || "").replace(/^@+/, "");
+        if (bare) {
+          const pattern = new RegExp(`^@?${bare.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
+          const taken = await User.exists({ _id: { $ne: id }, handle: pattern });
+          if (taken) return res.status(409).json({ status: false, message: "That handle is already taken" });
+        }
+      }
+
       const classYear = yearLocked ? existing.classYear : (user.classYear ?? existing.classYear);
       const graduated = Number(classYear) > 0 && Number(classYear) <= new Date().getFullYear();
-      if (graduated && !req.params.id) {
+      if (graduated && !req.params.id && ACADEMIC_ROLES.includes(String(existing.role))) {
         user.role = "ALUMNI";
         user.alsoAlumni = true;
       }

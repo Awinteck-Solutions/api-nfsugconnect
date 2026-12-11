@@ -2,7 +2,7 @@ import { Request, Response } from "express";
 import User from "../../auth/schema/user.schema";
 import FeatureRecord from "../../features/schema/feature-record.schema";
 import Interaction from "../../features/schema/interaction.schema";
-import { Roles } from "../../auth/enums/roles.enum";
+import { ACADEMIC_ROLES, MEMBER_ROLES, Roles, roleLabel } from "../../auth/enums/roles.enum";
 import { interactionsFor } from "../../access/controllers/admin-data.controller";
 
 const highlightFields = ["date", "time", "location", "campus", "company", "type", "category", "deadline", "amount", "salary", "format", "role", "position", "year", "goal", "raised"];
@@ -18,6 +18,24 @@ const highlightsByRole = {
     { feature: "events", label: "Upcoming events" },
     { feature: "jobs", label: "Career opportunities" },
     { feature: "support", label: "Giving campaigns" },
+  ],
+  [Roles.LECTURER]: [
+    { feature: "events", label: "Upcoming events" },
+    { feature: "resources", label: "Teaching resources" },
+    { feature: "scholarships", label: "Scholarships to share" },
+    { feature: "news", label: "Department news" },
+  ],
+  [Roles.PARTNER]: [
+    { feature: "events", label: "Upcoming events" },
+    { feature: "marketplace", label: "Marketplace" },
+    { feature: "jobs", label: "Jobs & internships" },
+    { feature: "support", label: "Giving campaigns" },
+  ],
+  [Roles.OTHER]: [
+    { feature: "events", label: "Upcoming events" },
+    { feature: "news", label: "Department news" },
+    { feature: "marketplace", label: "Marketplace" },
+    { feature: "jobs", label: "Opportunities" },
   ],
 };
 
@@ -217,7 +235,7 @@ async function membersForYearGroup(yearGroup: any, community: any) {
     return enrichMembers(seeded);
   }
   const registered: any[] = await User.find(query)
-    .select("firstname lastname email handle headline bio location organisation interests socials program profileImage classYear hidePersonalDetails role")
+    .select("firstname lastname email handle headline bio location organisation interests socials program profileImage classYear hidePersonalDetails role roleDetail")
     .limit(5000)
     .lean();
   const fromUsers = registered.map((user) => {
@@ -228,7 +246,7 @@ async function membersForYearGroup(yearGroup: any, community: any) {
       handle: user.handle || "",
       slug: user.handle || String(user._id),
       email: user.email,
-      role: user.role === Roles.ALUMNI ? "Alumni" : "Student",
+      role: roleLabel(user.role, user.roleDetail),
       headline: profile.headline,
       program: profile.program,
       classYear: profile.classYear,
@@ -346,7 +364,7 @@ export async function ensureYearGroupRecords(classYear: unknown, yearGroupSlug?:
   return { yearRecord, communityRecord, year, slug };
 }
 
-async function loadYearGroupBundle(user: any) {
+async function loadYearGroupBundle(user: any, options: { create?: boolean } = {}) {
   const yearGroups = await FeatureRecord.find({ feature: "year-groups", kind: "item" });
   let yearRecord = null as any;
   if (user.yearGroupSlug) {
@@ -355,7 +373,7 @@ async function loadYearGroupBundle(user: any) {
   if (!yearRecord && user.classYear) {
     yearRecord = yearGroups.find((item) => Number(item.data?.year) === Number(user.classYear)) || null;
   }
-  if (!yearRecord && (user.classYear || user.yearGroupSlug)) {
+  if (!yearRecord && options.create !== false && (user.classYear || user.yearGroupSlug)) {
     const created = await ensureYearGroupRecords(user.classYear, user.yearGroupSlug);
     yearRecord = created?.yearRecord || null;
     if (yearRecord && !user.yearGroupSlug) {
@@ -515,6 +533,22 @@ function graduatedYear(classYear: unknown) {
   return Number.isFinite(year) && year > 0 && year <= new Date().getFullYear();
 }
 
+/** Lets an admin load the member dashboard as another member type. Changes stay in memory and are never saved. */
+function applyAdminPreview(user: any, query: any) {
+  if (user.role !== Roles.ADMIN) return null;
+  const role = String(query?.viewAs || "").toUpperCase() as Roles;
+  if (!MEMBER_ROLES.includes(role)) return null;
+  const year = Number(query?.viewAsYear);
+  const academic = ACADEMIC_ROLES.includes(role);
+  const classYear = academic && Number.isInteger(year) && year >= 1950 && year <= new Date().getFullYear() + 10 ? year : null;
+  user.role = role;
+  user.classYear = classYear;
+  user.yearGroupSlug = classYear ? `class-of-${classYear}` : null;
+  user.alsoAlumni = role === Roles.ALUMNI;
+  if (role === Roles.OTHER && !user.roleDetail) user.roleDetail = "Guest";
+  return { role, classYear };
+}
+
 async function applyGraduation(user: any) {
   if (user.role === Roles.STUDENT && graduatedYear(user.classYear)) {
     user.role = Roles.ALUMNI;
@@ -599,7 +633,8 @@ export class DashboardController {
       if (!user) {
         return res.status(404).json({ status: false, message: "User not found" });
       }
-      await applyGraduation(user);
+      const preview = applyAdminPreview(user, req.query);
+      if (!preview) await applyGraduation(user);
       const prefs = notificationPrefs(user);
 
       const activity = await interactionsFor({ $or: [{ actorId: user._id }, { "payload.email": user.email }] }, 50);
@@ -641,7 +676,7 @@ export class DashboardController {
         { key: "donations", label: "Donated", value: donated, currency: true },
       ];
 
-      const yearGroupBundle = await loadYearGroupBundle(user);
+      const yearGroupBundle = await loadYearGroupBundle(user, { create: !preview });
       const { circles, directory, groupSlugs } = await loadCommunityCircles(user, yearGroupBundle);
       const managedSlugs = (Array.isArray(user.managedCommunitySlugs) ? user.managedCommunitySlugs : []).map((slug: string) => String(slug)).filter(Boolean);
       const managedRecords = managedSlugs.length
@@ -700,6 +735,7 @@ export class DashboardController {
           user,
           role: user.role,
           alsoAlumni,
+          preview,
           cards,
           activity,
           highlights,
@@ -932,10 +968,10 @@ export class DashboardController {
       const day = 24 * 60 * 60 * 1000;
       const since30 = new Date(now - 30 * day);
       const since60 = new Date(now - 60 * day);
-      const members = { role: { $in: [Roles.STUDENT, Roles.ALUMNI] } };
+      const members = { role: { $in: MEMBER_ROLES } };
 
       const [
-        totalUsers, students, alumni, admins, activeMembers,
+        totalUsers, students, alumni, admins, otherMembers, activeMembers,
         records, recordsUpdated30, totalSubmissions, newSubmissions,
         recentUsers, recentSubmissions,
         signupRows, submissionRows, actionRows, statusRows,
@@ -947,6 +983,7 @@ export class DashboardController {
         User.countDocuments({ role: Roles.STUDENT }),
         User.countDocuments({ role: Roles.ALUMNI }),
         User.countDocuments({ role: Roles.ADMIN }),
+        User.countDocuments({ role: { $in: [Roles.LECTURER, Roles.PARTNER, Roles.OTHER] } }),
         Interaction.distinct("actorId", { createdAt: { $gte: since30 }, actorId: { $ne: null } }),
         FeatureRecord.countDocuments({ kind: "item" }),
         FeatureRecord.countDocuments({ kind: "item", updatedAt: { $gte: since30 } }),
@@ -1032,7 +1069,7 @@ export class DashboardController {
         message: "Admin dashboard loaded",
         response: {
           metrics: {
-            totalUsers, students, alumni, admins, records, recordsUpdated30, totalSubmissions, newSubmissions,
+            totalUsers, students, alumni, admins, otherMembers, records, recordsUpdated30, totalSubmissions, newSubmissions,
             activeMembers: activeMembers.length, newsletter,
           },
           trends: {
@@ -1045,6 +1082,7 @@ export class DashboardController {
             label: month.label,
             students: signupMap.get(`${month.key}-${Roles.STUDENT}`) || 0,
             alumni: signupMap.get(`${month.key}-${Roles.ALUMNI}`) || 0,
+            others: [Roles.LECTURER, Roles.PARTNER, Roles.OTHER].reduce((total, role) => total + (signupMap.get(`${month.key}-${role}`) || 0), 0),
           })),
           submissionsByFeature: submissionRows.map((row) => ({ feature: row._id, count: row.count })).sort((a, b) => b.count - a.count),
           submissionsByAction: actionRows.map((row) => ({ action: row._id, count: row.count })).sort((a, b) => b.count - a.count),
@@ -1156,11 +1194,12 @@ export class DashboardController {
       const user = await User.findById(userId).select("-password -otp -__v");
       if (!user) return res.status(404).json({ status: false, message: "User not found" });
       const graduated = graduatedYear(user.classYear);
-      const isAlumni = user.role === Roles.ALUMNI || Boolean(user.alsoAlumni) || graduated;
+      const academic = ACADEMIC_ROLES.includes(user.role);
+      const isAlumni = user.role === Roles.ALUMNI || user.role === Roles.LECTURER || Boolean(user.alsoAlumni) || (academic && graduated);
       if (!isAlumni) {
         return res.status(400).json({
           status: false,
-          message: "Mentorship listing is for alumni. Set your class year or alumni status under Account first.",
+          message: "Mentorship listing is for alumni and lecturers. Set your class year or alumni status under Account first.",
         });
       }
 
@@ -1170,12 +1209,12 @@ export class DashboardController {
         ? req.body.focusAreas.map((item: any) => String(item).trim()).filter(Boolean).slice(0, 12)
         : [];
       const { mentorSlugForUser, syncMentorPublicRecords } = await import("../../../helpers/mentor-public");
-      const slug = mentorSlugForUser(user);
-      await syncMentorPublicRecords(user, {
+      const synced = await syncMentorPublicRecords(user, {
         available,
         availability,
         focusAreas,
       });
+      const slug = synced?.slug || mentorSlugForUser(user);
 
       await User.updateOne(
         { _id: user._id },
@@ -1184,8 +1223,8 @@ export class DashboardController {
             mentorshipAvailable: available,
             mentorSlug: available ? slug : (user.mentorSlug || slug),
             mentorAvailability: availability,
-            alsoAlumni: true,
-            ...(graduated && user.role !== Roles.ADMIN ? { role: Roles.ALUMNI } : {}),
+            ...(academic ? { alsoAlumni: true } : {}),
+            ...(graduated && user.role === Roles.STUDENT ? { role: Roles.ALUMNI } : {}),
           },
         },
       );

@@ -114,6 +114,9 @@ export class AccessController {
       if (!req.params.id && (!firstname || !lastname || !email || !password || !adminRole)) {
         return res.status(400).json({ status: false, message: "Name, email, password, and role are required" });
       }
+      if (status && !["ACTIVE", "DEACTIVE"].includes(status)) {
+        return res.status(400).json({ status: false, message: "Status must be ACTIVE or DEACTIVE" });
+      }
       if (adminRole) {
         const role = await Role.findById(adminRole);
         if (!role) return res.status(400).json({ status: false, message: "Selected role does not exist" });

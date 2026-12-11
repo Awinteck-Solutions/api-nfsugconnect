@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import FeatureRecord from "../schema/feature-record.schema";
 import Interaction from "../schema/interaction.schema";
 import User from "../../auth/schema/user.schema";
+import { roleLabel } from "../../auth/enums/roles.enum";
 import { featureDefinitions } from "../feature.registry";
 import { sendMail } from "../../../helpers/emailer";
 import {
@@ -89,6 +90,79 @@ async function enrichLinkedUserProfiles(feature: string, items: any[]) {
   return items.map((item) => {
     const user = (item.userId && byId.get(String(item.userId))) || byEmail.get(String(item.email || "").toLowerCase());
     return user ? overlayMentorFromUser(item, user) : item;
+  });
+}
+
+const MARKETPLACE_GALLERY_MAX = 5;
+
+function cleanStrings(value: any, limit: number) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    const text = String(item ?? "").trim();
+    if (!text || seen.has(text.toLowerCase())) continue;
+    seen.add(text.toLowerCase());
+    out.push(text);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function normalizeMarketplaceOwner(owner: any) {
+  if (!owner || typeof owner !== "object") return null;
+  const userId = String(owner.userId || "").trim();
+  const name = String(owner.name || "").trim();
+  if (!userId && !name) return null;
+  return {
+    mode: userId ? "member" : "custom",
+    userId: userId || "",
+    name,
+    avatar: String(owner.avatar || "").trim(),
+    bio: String(owner.bio || "").trim(),
+    ...(userId ? { handle: String(owner.handle || "").trim(), headline: String(owner.headline || "").trim() } : {}),
+  };
+}
+
+/** Returns an error message when the listing can't be saved, otherwise normalizes the body in place. */
+function prepareMarketplaceBody(body: any, existing: any = {}) {
+  const merged = { ...(existing || {}), ...(body || {}) };
+  const products = cleanStrings(merged.products, 40);
+  if (!products.length) return "Add at least one product or service.";
+  const gallery = cleanStrings(merged.gallery, 50);
+  if (gallery.length > MARKETPLACE_GALLERY_MAX) return `The gallery can have at most ${MARKETPLACE_GALLERY_MAX} images.`;
+  body.products = products;
+  body.gallery = gallery;
+  if ("tags" in merged) body.tags = cleanStrings(merged.tags, 12);
+  if ("owner" in (body || {})) body.owner = normalizeMarketplaceOwner(body.owner);
+  return null;
+}
+
+async function enrichMarketplaceOwners(items: any[]) {
+  const ids = Array.from(new Set(items.map((item) => item?.owner?.userId).filter(Boolean).map(String)))
+    .filter((id) => /^[a-f0-9]{24}$/i.test(id));
+  if (!ids.length) return items;
+  const users = await User.find({ _id: { $in: ids } })
+    .select("firstname lastname handle headline bio profileImage role roleDetail classYear status")
+    .lean();
+  const byId = new Map(users.map((user: any) => [String(user._id), user]));
+  return items.map((item) => {
+    const user: any = item?.owner?.userId && byId.get(String(item.owner.userId));
+    if (!user || user.status === "DEACTIVE") return item;
+    return {
+      ...item,
+      owner: {
+        ...item.owner,
+        mode: "member",
+        name: [user.firstname, user.lastname].filter(Boolean).join(" ") || item.owner.name,
+        avatar: user.profileImage || item.owner.avatar || "",
+        bio: user.bio || item.owner.bio || "",
+        headline: user.headline || "",
+        handle: user.handle || "",
+        role: roleLabel(user.role, user.roleDetail),
+        classYear: user.classYear || null,
+      },
+    };
   });
 }
 
@@ -405,6 +479,18 @@ function slugify(value: string) {
     .replace(/^-+|-+$/g, "") || `item-${Date.now()}`;
 }
 
+/** Next free slug for the feature (base, base-2, base-3, ...) so creating never replaces an existing record. */
+export async function uniqueSlug(feature: string, base: string) {
+  const taken = new Set(
+    (await FeatureRecord.find({ feature, kind: "item", slug: new RegExp(`^${base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(-\\d+)?$`) }).select("slug").lean())
+      .map((item: any) => item.slug),
+  );
+  if (!taken.has(base)) return base;
+  let n = 2;
+  while (taken.has(`${base}-${n}`)) n += 1;
+  return `${base}-${n}`;
+}
+
 export class FeatureController {
   static manifest(req: Request, res: Response) {
     return res.json({
@@ -437,6 +523,7 @@ export class FeatureController {
         response = await attachLiveMemberCounts(response);
       }
       response = await enrichLinkedUserProfiles(feature, response);
+      if (feature === "marketplace") response = await enrichMarketplaceOwners(response);
       if (feature === "mentors") {
         response = response.filter((item) => item.mentorshipAvailable !== false);
       }
@@ -466,7 +553,7 @@ export class FeatureController {
           else if (slug) query.yearGroupSlug = slug;
           else if (year) query.classYear = year;
           const users = await User.find(query)
-            .select("firstname lastname email handle headline bio location organisation program profileImage classYear hidePersonalDetails role")
+            .select("firstname lastname email handle headline bio location organisation program profileImage classYear hidePersonalDetails role roleDetail")
             .limit(5000)
             .lean();
           const fromUsers = users.map((user: any) => {
@@ -500,7 +587,7 @@ export class FeatureController {
               image: user.profileImage || "",
               profileImage: user.profileImage || "",
               classYear: user.classYear || year,
-              role: user.role === "ALUMNI" ? "Alumni" : "Student",
+              role: roleLabel(user.role, user.roleDetail),
               hidePersonalDetails: false,
             };
           });
@@ -537,7 +624,8 @@ export class FeatureController {
           }
         }
       }
-      const [enriched] = await enrichLinkedUserProfiles(feature, [response]);
+      let [enriched] = await enrichLinkedUserProfiles(feature, [response]);
+      if (feature === "marketplace") [enriched] = await enrichMarketplaceOwners([enriched || response]);
       return res.json({ status: true, message: `${feature} loaded`, response: enriched || response });
     } catch (error) {
       return res.status(500).json({ status: false, message: "System error" });
@@ -571,12 +659,16 @@ export class FeatureController {
 
   static async create(feature: string, req: Request, res: Response) {
     try {
-      const slug = slugify(req.body.slug || req.body.title || req.body.name || (req.body.year ? `class-of-${req.body.year}` : "") || req.body.id);
-      const record = await FeatureRecord.findOneAndUpdate(
-        { feature, kind: "item", slug },
-        { data: recordData(req.body) },
-        { upsert: true, new: true, setDefaultsOnInsert: true },
-      );
+      if (feature === "marketplace") {
+        const invalid = prepareMarketplaceBody(req.body);
+        if (invalid) return res.status(400).json({ status: false, message: invalid });
+      }
+      const base = slugify(req.body.slug || req.body.title || req.body.name || (req.body.year ? `class-of-${req.body.year}` : "") || req.body.id);
+      if (feature === "year-groups" && await FeatureRecord.exists({ feature, kind: "item", slug: base })) {
+        return res.status(409).json({ status: false, message: "That year group already exists. Edit it instead." });
+      }
+      const slug = await uniqueSlug(feature, base);
+      const record = await FeatureRecord.create({ feature, kind: "item", slug, data: { ...recordData(req.body), slug } });
       const broadcast = await maybeBroadcast(feature, record, req.body);
       return res.status(201).json({
         status: true,
@@ -585,6 +677,7 @@ export class FeatureController {
         broadcast: broadcast || undefined,
       });
     } catch (error) {
+      if (error && error.code === 11000) return res.status(409).json({ status: false, message: "Slug already exists" });
       return res.status(500).json({ status: false, message: "System error" });
     }
   }
@@ -593,6 +686,10 @@ export class FeatureController {
     try {
       const record = await FeatureRecord.findOne({ feature, kind: "item", slug: req.params.slug });
       if (!record) return res.status(404).json({ status: false, message: "Not found" });
+      if (feature === "marketplace") {
+        const invalid = prepareMarketplaceBody(req.body, record.data);
+        if (invalid) return res.status(400).json({ status: false, message: invalid });
+      }
       if (req.body.slug) record.slug = slugify(req.body.slug);
       record.data = { ...(record.data || {}), ...recordData(req.body), slug: record.slug };
       record.markModified("data");

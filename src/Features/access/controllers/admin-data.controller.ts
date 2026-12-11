@@ -2,9 +2,12 @@ import { Request, Response } from "express";
 import User from "../../auth/schema/user.schema";
 import Interaction from "../../features/schema/interaction.schema";
 import FeatureRecord from "../../features/schema/feature-record.schema";
+import { MEMBER_ROLES, roleLabel } from "../../auth/enums/roles.enum";
+import { uniqueSlug } from "../../features/controllers/feature.controller";
+import { removeMemberPublicRecords } from "../../../helpers/mentor-public";
 
 const interactionStatuses = ["NEW", "PENDING", "APPROVED", "REJECTED", "PUBLISHED", "REVIEWED", "ARCHIVED"];
-const memberRoles = ["STUDENT", "ALUMNI"];
+const memberRoles = MEMBER_ROLES;
 const actorFields = "firstname lastname email role profileImage";
 
 function slugify(value: string) {
@@ -19,7 +22,10 @@ async function publishSubmission(interaction: any) {
   const feature = String(interaction.feature || "");
   const payload = interaction.payload || {};
   const title = String(payload.title || payload.name || interaction.targetSlug || "Untitled").trim();
-  const slug = slugify(payload.publishedSlug || payload.slug || interaction.targetSlug || title) || `item-${Date.now().toString(36)}`;
+  const wanted = slugify(payload.publishedSlug || payload.slug || interaction.targetSlug || title) || `item-${Date.now().toString(36)}`;
+  const current = await FeatureRecord.findOne({ feature, kind: "item", slug: wanted }).select("data.sourceSubmissionId").lean();
+  const ownsSlug = current && String((current as any).data?.sourceSubmissionId || "") === String(interaction._id);
+  const slug = !current || ownsSlug ? wanted : await uniqueSlug(feature, wanted);
   const base: any = {
     title,
     name: title,
@@ -164,6 +170,38 @@ export class AdminDataController {
     }
   }
 
+  static async lookupMembers(req: Request, res: Response) {
+    try {
+      const q = String(req.query.q || "").trim().slice(0, 80);
+      const filter: any = { role: { $in: memberRoles }, status: { $ne: "DEACTIVE" } };
+      if (q) {
+        const pattern = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+        filter.$or = [{ firstname: pattern }, { lastname: pattern }, { email: pattern }, { handle: pattern }];
+      }
+      const users = await User.find(filter)
+        .sort({ firstname: 1 })
+        .limit(20)
+        .select("firstname lastname email handle headline bio profileImage role roleDetail classYear")
+        .lean();
+      return res.json({
+        status: true,
+        response: users.map((user: any) => ({
+          id: String(user._id),
+          name: [user.firstname, user.lastname].filter(Boolean).join(" ") || user.email,
+          email: user.email || "",
+          handle: user.handle || "",
+          headline: user.headline || "",
+          bio: user.bio || "",
+          avatar: user.profileImage || "",
+          role: roleLabel(user.role, user.roleDetail),
+          classYear: user.classYear || null,
+        })),
+      });
+    } catch (error) {
+      return res.status(500).json({ status: false, message: "System error" });
+    }
+  }
+
   static async listMembers(req: Request, res: Response) {
     try {
       const filter: any = { role: { $in: memberRoles } };
@@ -198,12 +236,13 @@ export class AdminDataController {
   static async updateMember(req: Request, res: Response) {
     try {
       const updates: any = {};
-      ["firstname", "lastname", "phoneNumber"].forEach((key) => {
-        if (typeof req.body[key] === "string") updates[key] = req.body[key];
+      ["firstname", "lastname", "phoneNumber", "roleDetail"].forEach((key) => {
+        if (typeof req.body[key] === "string") updates[key] = req.body[key].trim().slice(0, key === "roleDetail" ? 80 : 120);
       });
       if (req.body.role) {
-        if (!memberRoles.includes(req.body.role)) return res.status(400).json({ status: false, message: "Members can only be students or alumni" });
+        if (!memberRoles.includes(req.body.role)) return res.status(400).json({ status: false, message: "Unknown member type" });
         updates.role = req.body.role;
+        if (req.body.role === "ALUMNI") updates.alsoAlumni = true;
       }
       if (req.body.status) {
         if (!["ACTIVE", "DEACTIVE"].includes(req.body.status)) return res.status(400).json({ status: false, message: "Unknown status" });
@@ -262,6 +301,7 @@ export class AdminDataController {
     try {
       const member = await User.findOneAndDelete({ _id: req.params.id, role: { $in: memberRoles } });
       if (!member) return res.status(404).json({ status: false, message: "Member not found" });
+      await removeMemberPublicRecords(member);
       return res.json({ status: true, message: "Member deleted" });
     } catch (error) {
       return res.status(500).json({ status: false, message: "System error" });
